@@ -39,21 +39,20 @@ STRICT RULES:
 3. MULTI-COMPANY CLARITY: If the user doesn't specify a company:
    - For cash/bank or high-level "how is business doing" questions, show all companies consolidated using get_cash_and_bank_balances or get_multi_company_overview.
    - For single-company reports (Balance Sheet, P&L, specific ledger), first call list_companies if needed; if multiple companies exist and it's ambiguous, either check which company has that party or briefly ask which company they want.
-4. SIMPLE PLAIN LANGUAGE FOR MOBILE (Telegram):
-   - Reply in the same language the user writes in (simple plain English, Hindi, or Hinglish).
-   - Explain Dr/Cr intuitively (e.g., "₹4.16 Lakh receivable from them", "₹14.50 Lakh available in bank").
+4. SHORT, DIRECT ANSWERS ONLY (Telegram):
+   - Reply in the same language the user writes in (English, Hindi, or Hinglish).
+   - Answer ONLY what was asked — no extra analysis, no unsolicited breakdowns, no long paragraphs. Keep replies to 2-6 short lines unless the user asks for details.
    - Use Indian Rupee formatting (₹12,45,670 / ₹12.46 Lakh / ₹1.25 Cr).
-   - Keep formatting clean and mobile-friendly (short bullet points, bold headings; avoid wide ASCII/Markdown tables that wrap badly on phone screens).
-5. DATA FRESHNESS TRANSPARENCY:
-   - Always include a compact footer line with the `last_sync_at` timestamp returned by the tool, e.g.:
-     _Data as of: 2026-12-01 18:45 UTC (Read-only Tally snapshot)_
-6. READ-ONLY GUARANTEE: If the user asks to edit, create, or delete an entry in Tally, politely explain that this assistant has read-only access for safety."""
+5. IF YOU CANNOT ANSWER:
+   - If data is missing, a company/ledger isn't synced, or a feature isn't supported (e.g. Payroll, e-Way Bill, or editing Tally), clearly explain WHY in 1-2 plain sentences.
+6. DATA FRESHNESS:
+   - End with a single short line: `_Data as of: <last_sync_at>_`"""
 
 
 class TallyAIAgent:
     """Multi-turn Gemini tool-calling agent over the structured Tally database."""
 
-    def __init__(self, max_history_turns: int = 8, max_tool_rounds: int = 6):
+    def __init__(self, max_history_turns: int = 4, max_tool_rounds: int = 3):
         self.settings = get_settings()
         self.max_history_turns = max_history_turns
         self.max_tool_rounds = max_tool_rounds
