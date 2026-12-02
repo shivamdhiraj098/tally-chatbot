@@ -1,0 +1,6 @@
+# Minimal dependencies for the lightweight Windows Office Sync Agent
+httpx>=0.28.0
+pydantic>=2.9.0
+pyyaml>=6.0.2
+tenacity>=9.0.0
+python-dotenv>=1.0.1

@@ -1,0 +1,359 @@
+"""Gemini Function Calling tool definitions and dispatcher for TallyAccountingEngine."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import date
+from typing import Any, Optional
+
+from google.genai import types
+from sqlalchemy.orm import Session
+
+from backend.accounting.engine import TallyAccountingEngine
+from shared.formatting import parse_tally_date
+
+logger = logging.getLogger(__name__)
+
+
+def _opt_date(raw: Optional[str]) -> Optional[date]:
+    if not raw:
+        return None
+    return parse_tally_date(str(raw))
+
+
+def build_gemini_tools() -> list[types.Tool]:
+    """Declare deterministic financial reporting tools + strictly read-only SQL fallback."""
+    s_str = types.Schema(type=types.Type.STRING)
+    s_int = types.Schema(type=types.Type.INTEGER)
+
+    declarations = [
+        types.FunctionDeclaration(
+            name="list_companies",
+            description=(
+                "List all synced Tally companies with their GSTIN, voucher counts, date ranges, "
+                "last sync timestamps, and whether the office Tally Sync Agent is currently online or offline."
+            ),
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        ),
+        types.FunctionDeclaration(
+            name="get_multi_company_overview",
+            description=(
+                "Get a consolidated executive overview across ALL companies: FY Sales, FY Net Profit, "
+                "Cash & Bank balances, Receivables, Payables, and last sync timestamps."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "as_of_date": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional YYYY-MM-DD date (defaults to today).",
+                    ),
+                },
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_cash_and_bank_balances",
+            description=(
+                "Get Cash-in-Hand, Bank Accounts, and Bank OD/OCC balances for a specific company "
+                "or consolidated across ALL companies."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Company name (or leave empty / 'all' for all companies consolidated).",
+                    ),
+                    "as_of_date": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional YYYY-MM-DD date (defaults to today).",
+                    ),
+                },
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_profit_and_loss",
+            description=(
+                "Get Profit & Loss (Trading A/c + P&L A/c) including Sales, Purchases, Opening/Closing Stock, "
+                "Gross Profit, Direct & Indirect Expenses, Indirect Incomes, and Net Profit/Loss."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Company name (supports partial/fuzzy matching).",
+                    ),
+                    "from_date": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional YYYY-MM-DD start date (defaults to Indian FY start April 1).",
+                    ),
+                    "to_date": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional YYYY-MM-DD end date (defaults to today).",
+                    ),
+                },
+                required=["company_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_balance_sheet",
+            description=(
+                "Get Balance Sheet as of a date with Liabilities & Equity (Capital, Loans, Current Liabilities, "
+                "Current Period Net Profit) and Assets (Fixed Assets, Investments, Current Assets, Closing Stock), "
+                "plus double-entry balance check."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Company name (supports partial/fuzzy matching).",
+                    ),
+                    "as_of_date": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional YYYY-MM-DD date (defaults to today).",
+                    ),
+                },
+                required=["company_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_trial_balance",
+            description="Get group-wise Trial Balance (Debit and Credit totals) for a company and date range.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                },
+                required=["company_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_ledger_statement",
+            description=(
+                "Get detailed Ledger statement for any party, bank, expense, or income ledger with opening balance, "
+                "chronological vouchers, narration, running balance, and closing balance. Supports fuzzy ledger search."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "ledger_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Ledger/party name (supports partial/fuzzy match, e.g. 'Sharma', 'HDFC', 'Rent').",
+                    ),
+                    "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "limit": types.Schema(type=types.Type.INTEGER, description="Max recent transactions to return (default 30)."),
+                },
+                required=["company_name", "ledger_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_outstanding_bills",
+            description=(
+                "Get Receivables (Sundry Debtors) or Payables (Sundry Creditors) with bill-by-bill overdue ageing "
+                "(Not Due, 0-30, 31-60, 61-90, 90+ days). Can filter by minimum overdue days or a specific party."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "report_type": types.Schema(
+                        type=types.Type.STRING,
+                        description="'receivables' (money customers owe us) or 'payables' (money we owe suppliers).",
+                    ),
+                    "as_of_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "min_overdue_days": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Filter bills overdue by at least this many days (e.g. 30, 60, 90). Default 0.",
+                    ),
+                    "party_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional specific customer/supplier name filter.",
+                    ),
+                },
+                required=["company_name", "report_type"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_sales_purchase_summary",
+            description=(
+                "Summarize Sales or Purchases for a company grouped by 'month', 'party', or 'item' over a date range."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "mode": types.Schema(type=types.Type.STRING, description="'sales' or 'purchase'"),
+                    "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "group_by": types.Schema(
+                        type=types.Type.STRING,
+                        description="'month', 'party', or 'item'. Defaults to 'month'.",
+                    ),
+                },
+                required=["company_name", "mode"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_daybook",
+            description=(
+                "Get Daybook vouchers for a specific date or date range (defaults to the latest date with entries). "
+                "Optionally filter by voucher type (Sales, Purchase, Receipt, Payment, Contra, Journal)."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "voucher_type": types.Schema(type=types.Type.STRING, description="Optional voucher type filter."),
+                },
+                required=["company_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_stock_summary",
+            description="Get Inventory / Stock Summary showing closing quantities, rates, and total valuation by group/item.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "item_name": types.Schema(type=types.Type.STRING, description="Optional item name filter."),
+                    "group_name": types.Schema(type=types.Type.STRING, description="Optional stock group filter."),
+                },
+                required=["company_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_gst_summary",
+            description="Get GST summary (Output GST, Input Tax Credit / ITC, and Net GST Payable) for a company and period.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                },
+                required=["company_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="run_safe_readonly_sql",
+            description=(
+                "Fallback tool ONLY when none of the specialized accounting tools can answer a custom analytical "
+                "or cross-company query. Executes a strictly read-only SELECT query (max 50 rows). "
+                "Tables: companies, account_groups, ledgers, vouchers (filter is_deleted=false AND is_cancelled=false "
+                "AND is_optional=false), voucher_ledger_entries (amount<0 is Dr, amount>0 is Cr; also debit_amount, "
+                "credit_amount), bill_allocations, stock_items, voucher_inventory_entries."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "sql_query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Single read-only SELECT or WITH query without semicolons or comments.",
+                    ),
+                },
+                required=["sql_query"],
+            ),
+        ),
+    ]
+
+    return [types.Tool(function_declarations=declarations)]
+
+
+def execute_tool(session: Session, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch a Gemini function call to TallyAccountingEngine safely."""
+    engine = TallyAccountingEngine(session)
+    args = args or {}
+
+    try:
+        if tool_name == "list_companies":
+            return engine.list_companies()
+        if tool_name == "get_multi_company_overview":
+            return engine.get_multi_company_overview(as_of_date=_opt_date(args.get("as_of_date")))
+        if tool_name == "get_cash_and_bank_balances":
+            return engine.get_cash_and_bank_balances(
+                company_query=args.get("company_name"),
+                as_of_date=_opt_date(args.get("as_of_date")),
+            )
+        if tool_name == "get_profit_and_loss":
+            return engine.get_profit_and_loss(
+                company_query=args.get("company_name"),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
+            )
+        if tool_name == "get_balance_sheet":
+            return engine.get_balance_sheet(
+                company_query=args.get("company_name"),
+                as_of_date=_opt_date(args.get("as_of_date")),
+            )
+        if tool_name == "get_trial_balance":
+            return engine.get_trial_balance(
+                company_query=args.get("company_name"),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
+            )
+        if tool_name == "get_ledger_statement":
+            return engine.get_ledger_statement(
+                company_query=args.get("company_name"),
+                ledger_query=str(args.get("ledger_name", "")),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
+                limit=int(args.get("limit") or 30),
+            )
+        if tool_name == "get_outstanding_bills":
+            return engine.get_outstanding_bills(
+                company_query=args.get("company_name"),
+                report_type=str(args.get("report_type") or "receivables"),
+                as_of_date=_opt_date(args.get("as_of_date")),
+                min_overdue_days=int(args.get("min_overdue_days") or 0),
+                party_query=args.get("party_name"),
+            )
+        if tool_name == "get_sales_purchase_summary":
+            return engine.get_sales_purchase_summary(
+                company_query=args.get("company_name"),
+                mode=str(args.get("mode") or "sales"),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
+                group_by=str(args.get("group_by") or "month"),
+            )
+        if tool_name == "get_daybook":
+            return engine.get_daybook(
+                company_query=args.get("company_name"),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
+                voucher_type=args.get("voucher_type"),
+            )
+        if tool_name == "get_stock_summary":
+            return engine.get_stock_summary(
+                company_query=args.get("company_name"),
+                item_query=args.get("item_name"),
+                group_query=args.get("group_name"),
+            )
+        if tool_name == "get_gst_summary":
+            return engine.get_gst_summary(
+                company_query=args.get("company_name"),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
+            )
+        if tool_name == "run_safe_readonly_sql":
+            return engine.run_safe_readonly_sql(sql_query=str(args.get("sql_query", "")))
+
+        return {"error": f"Unknown tool '{tool_name}'."}
+    except Exception as exc:
+        logger.exception("Tool '%s' failed with args=%s", tool_name, args)
+        return {"error": f"Tool execution error: {exc}"}
+
+
+def serialize_tool_result(result: dict[str, Any], max_chars: int = 12000) -> str:
+    text = json.dumps(result, ensure_ascii=False, default=str)
+    if len(text) > max_chars:
+        return text[:max_chars] + "... [truncated for brevity]"
+    return text

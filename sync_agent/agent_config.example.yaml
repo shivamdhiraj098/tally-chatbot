@@ -1,0 +1,31 @@
+# ====================================================================
+# TallyPrime Office Sync Agent Configuration
+# Copy to `sync_agent/agent_config.yaml` on your office Tally PC/Server
+# ====================================================================
+
+agent_id: "office-main-server"
+
+# Your deployed Cloud API URL (e.g. Render Free https://tally-ai-cloud.onrender.com)
+cloud_api_url: "https://tally-ai-cloud.onrender.com"
+
+# Must match SYNC_API_KEY in your Cloud Backend's .env
+sync_api_key: "change-me-to-a-long-random-secret-key"
+
+# TallyPrime XML HTTP endpoints on your office LAN (port 9000 is Tally's default)
+# Option A (Recommended): Run on the Main Tally Server PC where companies are open
+tally_endpoints:
+  - "http://localhost:9000"
+  # Option B (Multi-PC LAN): Add employee PC LAN IPs if different people open different companies!
+  # - "http://192.168.1.11:9000"
+  # - "http://192.168.1.12:9000"
+  # - "http://192.168.1.13:9000"
+
+# Check if Tally is on & has new ALTERID changes every 60 seconds (zero load when idle/off)
+poll_interval_seconds: 60
+
+# Check for deleted vouchers every 30 minutes
+reconcile_interval_minutes: 30
+
+# Vouchers per compressed HTTPS batch
+batch_size: 500
+enable_gzip: true

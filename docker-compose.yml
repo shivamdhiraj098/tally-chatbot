@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tally_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tally_db}
+      POSTGRES_USER: ${POSTGRES_USER:-tally_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tally_pass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - tally_pgdata:/var/lib/postgresql/data
+      - ./backend/db/postgres_extras.sql:/docker-entrypoint-initdb.d/99_extras.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tally_user} -d ${POSTGRES_DB:-tally_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    container_name: tally_cloud_api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tally_user}:${POSTGRES_PASSWORD:-tally_pass}@postgres:5432/${POSTGRES_DB:-tally_db}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  telegram_bot:
+    build: .
+    container_name: tally_telegram_bot
+    restart: unless-stopped
+    command: ["python", "-m", "backend.run_bot"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-tally_user}:${POSTGRES_PASSWORD:-tally_pass}@postgres:5432/${POSTGRES_DB:-tally_db}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+volumes:
+  tally_pgdata:

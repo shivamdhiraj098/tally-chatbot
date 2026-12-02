@@ -1,0 +1,907 @@
+"""Repository for idempotent multi-company Tally ingestion, hierarchy resolution & reconciliation."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Optional
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from backend.db.schema import (
+    AccountGroup,
+    AgentHeartbeat,
+    AuthorizedUser,
+    BillAllocation,
+    Company,
+    Ledger,
+    StockGroup,
+    StockItem,
+    StockSnapshot,
+    SyncLog,
+    Voucher,
+    VoucherInventoryEntry,
+    VoucherLedgerEntry,
+    VoucherType,
+)
+from shared.models import (
+    AgentHeartbeatRequest,
+    CompanySyncMeta,
+    CompanySyncStateResponse,
+    MastersSyncRequest,
+    ReconcileVouchersRequest,
+    VouchersSyncRequest,
+)
+
+
+# Canonical TallyPrime 28 Standard Account Groups
+# Format: lower_name -> (canonical_name, top_group, nature, is_revenue, affects_gross_profit)
+STANDARD_TALLY_GROUPS: dict[str, tuple[str, str, str, bool, bool]] = {
+    # Assets (Non-Revenue)
+    "fixed assets": ("Fixed Assets", "Fixed Assets", "Assets", False, False),
+    "investments": ("Investments", "Investments", "Assets", False, False),
+    "current assets": ("Current Assets", "Current Assets", "Assets", False, False),
+    "bank accounts": ("Bank Accounts", "Current Assets", "Assets", False, False),
+    "cash-in-hand": ("Cash-in-Hand", "Current Assets", "Assets", False, False),
+    "cash in hand": ("Cash-in-Hand", "Current Assets", "Assets", False, False),
+    "deposits (asset)": ("Deposits (Asset)", "Current Assets", "Assets", False, False),
+    "loans & advances (asset)": ("Loans & Advances (Asset)", "Current Assets", "Assets", False, False),
+    "stock-in-hand": ("Stock-in-Hand", "Current Assets", "Assets", False, False),
+    "sundry debtors": ("Sundry Debtors", "Current Assets", "Assets", False, False),
+    "misc. expenses (asset)": ("Misc. Expenses (ASSET)", "Misc. Expenses (ASSET)", "Assets", False, False),
+    # Liabilities (Non-Revenue)
+    "capital account": ("Capital Account", "Capital Account", "Liabilities", False, False),
+    "reserves & surplus": ("Reserves & Surplus", "Capital Account", "Liabilities", False, False),
+    "retained earnings": ("Retained Earnings", "Capital Account", "Liabilities", False, False),
+    "loans (liability)": ("Loans (Liability)", "Loans (Liability)", "Liabilities", False, False),
+    "bank od a/c": ("Bank OD A/c", "Loans (Liability)", "Liabilities", False, False),
+    "bank occ a/c": ("Bank OCC A/c", "Loans (Liability)", "Liabilities", False, False),
+    "secured loans": ("Secured Loans", "Loans (Liability)", "Liabilities", False, False),
+    "unsecured loans": ("Unsecured Loans", "Loans (Liability)", "Liabilities", False, False),
+    "current liabilities": ("Current Liabilities", "Current Liabilities", "Liabilities", False, False),
+    "duties & taxes": ("Duties & Taxes", "Current Liabilities", "Liabilities", False, False),
+    "provisions": ("Provisions", "Current Liabilities", "Liabilities", False, False),
+    "sundry creditors": ("Sundry Creditors", "Current Liabilities", "Liabilities", False, False),
+    "branch / divisions": ("Branch / Divisions", "Branch / Divisions", "Liabilities", False, False),
+    "suspense a/c": ("Suspense A/c", "Suspense A/c", "Liabilities", False, False),
+    # Income (Revenue)
+    "sales accounts": ("Sales Accounts", "Sales Accounts", "Income", True, True),
+    "direct incomes": ("Direct Incomes", "Direct Incomes", "Income", True, True),
+    "income (direct)": ("Direct Incomes", "Direct Incomes", "Income", True, True),
+    "indirect incomes": ("Indirect Incomes", "Indirect Incomes", "Income", True, False),
+    "income (indirect)": ("Indirect Incomes", "Indirect Incomes", "Income", True, False),
+    # Expenses (Revenue)
+    "purchase accounts": ("Purchase Accounts", "Purchase Accounts", "Expenses", True, True),
+    "direct expenses": ("Direct Expenses", "Direct Expenses", "Expenses", True, True),
+    "expenses (direct)": ("Direct Expenses", "Direct Expenses", "Expenses", True, True),
+    "indirect expenses": ("Indirect Expenses", "Indirect Expenses", "Expenses", True, False),
+    "expenses (indirect)": ("Indirect Expenses", "Indirect Expenses", "Expenses", True, False),
+}
+
+CASH_BANK_GROUPS = {"cash-in-hand", "cash in hand", "bank accounts", "bank od a/c", "bank occ a/c"}
+DEBTOR_GROUPS = {"sundry debtors"}
+CREDITOR_GROUPS = {"sundry creditors"}
+GST_GROUP_NAMES = {"duties & taxes"}
+
+STANDARD_BASE_VOUCHER_TYPES = {
+    "sales",
+    "purchase",
+    "receipt",
+    "payment",
+    "contra",
+    "journal",
+    "credit note",
+    "debit note",
+    "sales order",
+    "purchase order",
+    "delivery note",
+    "receipt note",
+    "stock journal",
+    "memo",
+    "reversing journal",
+}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _clean_name(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    cleaned = value.replace("\x04", "").strip()
+    if cleaned.lower() in ("primary", ""):
+        return ""
+    return cleaned
+
+
+class TallyRepository:
+    """Encapsulates all database reads/writes for syncing and user management."""
+
+    def __init__(self, session: Session):
+        self.session = session
+
+    def upsert_company(self, meta: CompanySyncMeta) -> Company:
+        company = self.session.execute(
+            select(Company).where(Company.guid == meta.guid)
+        ).scalar_one_or_none()
+
+        if company is None:
+            company = Company(
+                guid=meta.guid,
+                name=meta.name.strip(),
+                name_lower=meta.name.strip().lower(),
+                formal_name=meta.formal_name,
+                company_number=meta.company_number,
+                starting_from=meta.starting_from,
+                books_from=meta.books_from,
+                currency_symbol=meta.currency_symbol or "₹",
+                gstin=meta.gstin,
+                state=meta.state,
+                source_host=meta.source_host,
+                last_sync_at=_utcnow(),
+            )
+            self.session.add(company)
+            self.session.flush()
+        else:
+            company.name = meta.name.strip()
+            company.name_lower = meta.name.strip().lower()
+            if meta.formal_name:
+                company.formal_name = meta.formal_name
+            if meta.company_number:
+                company.company_number = meta.company_number
+            if meta.starting_from:
+                company.starting_from = meta.starting_from
+            if meta.books_from:
+                company.books_from = meta.books_from
+            if meta.currency_symbol:
+                company.currency_symbol = meta.currency_symbol
+            if meta.gstin:
+                company.gstin = meta.gstin
+            if meta.state:
+                company.state = meta.state
+            if meta.source_host:
+                company.source_host = meta.source_host
+            company.last_sync_at = _utcnow()
+            self.session.flush()
+
+        return company
+
+    def get_company_by_guid(self, company_guid: str) -> Optional[Company]:
+        return self.session.execute(
+            select(Company).where(Company.guid == company_guid)
+        ).scalar_one_or_none()
+
+    def get_company_sync_state(self, company_guid: str) -> Optional[CompanySyncStateResponse]:
+        company = self.get_company_by_guid(company_guid)
+        if not company:
+            return None
+        vch_count = self.session.execute(
+            select(func.count(Voucher.id)).where(
+                Voucher.company_id == company.id, Voucher.is_deleted.is_(False)
+            )
+        ).scalar_one()
+        ldg_count = self.session.execute(
+            select(func.count(Ledger.id)).where(Ledger.company_id == company.id)
+        ).scalar_one()
+        return CompanySyncStateResponse(
+            company_guid=company.guid,
+            company_name=company.name,
+            last_mst_alter_id=company.last_mst_alter_id,
+            last_vch_alter_id=company.last_vch_alter_id,
+            last_sync_at=company.last_sync_at,
+            voucher_count=int(vch_count),
+            ledger_count=int(ldg_count),
+        )
+
+    def sync_masters(self, payload: MastersSyncRequest) -> tuple[Company, int]:
+        """Idempotently upsert all masters for a company and resolve account hierarchy."""
+        company = self.upsert_company(payload.company)
+        processed = 0
+
+        # 1. Account Groups
+        existing_groups = {
+            g.name_lower: g
+            for g in self.session.execute(
+                select(AccountGroup).where(AccountGroup.company_id == company.id)
+            ).scalars()
+        }
+        for grp in payload.groups:
+            name = _clean_name(grp.name)
+            if not name:
+                continue
+            key = name.lower()
+            parent = _clean_name(grp.parent_name) or None
+            obj = existing_groups.get(key)
+            if obj is None:
+                obj = AccountGroup(
+                    company_id=company.id,
+                    guid=grp.guid,
+                    name=name,
+                    name_lower=key,
+                    parent_name=parent,
+                    primary_group=grp.primary_group,
+                    nature=grp.nature,
+                    is_revenue=bool(grp.is_revenue) if grp.is_revenue is not None else False,
+                    affects_gross_profit=(
+                        bool(grp.affects_gross_profit)
+                        if grp.affects_gross_profit is not None
+                        else False
+                    ),
+                    alter_id=grp.alter_id,
+                )
+                self.session.add(obj)
+                existing_groups[key] = obj
+            else:
+                obj.name = name
+                obj.guid = grp.guid or obj.guid
+                obj.parent_name = parent
+                if grp.primary_group:
+                    obj.primary_group = grp.primary_group
+                if grp.nature:
+                    obj.nature = grp.nature
+                if grp.is_revenue is not None:
+                    obj.is_revenue = grp.is_revenue
+                if grp.affects_gross_profit is not None:
+                    obj.affects_gross_profit = grp.affects_gross_profit
+                obj.alter_id = max(obj.alter_id, grp.alter_id)
+            processed += 1
+
+        self.session.flush()
+
+        # 2. Ledgers
+        existing_ledgers = {
+            l.name_lower: l
+            for l in self.session.execute(
+                select(Ledger).where(Ledger.company_id == company.id)
+            ).scalars()
+        }
+        for ldg in payload.ledgers:
+            name = _clean_name(ldg.name)
+            if not name:
+                continue
+            key = name.lower()
+            parent = _clean_name(ldg.parent_name) or None
+            obj = existing_ledgers.get(key)
+            if obj is None:
+                obj = Ledger(
+                    company_id=company.id,
+                    guid=ldg.guid,
+                    name=name,
+                    name_lower=key,
+                    parent_group_name=parent,
+                    opening_balance=ldg.opening_balance,
+                    credit_period_days=ldg.credit_period_days,
+                    credit_limit=ldg.credit_limit,
+                    gstin=ldg.gstin,
+                    pan=ldg.pan,
+                    state=ldg.state,
+                    phone=ldg.phone,
+                    email=ldg.email,
+                    address=ldg.address,
+                    is_billwise_on=ldg.is_billwise_on,
+                    alter_id=ldg.alter_id,
+                )
+                self.session.add(obj)
+                existing_ledgers[key] = obj
+            else:
+                obj.name = name
+                obj.guid = ldg.guid or obj.guid
+                obj.parent_group_name = parent
+                obj.opening_balance = ldg.opening_balance
+                obj.credit_period_days = ldg.credit_period_days
+                obj.credit_limit = ldg.credit_limit
+                obj.gstin = ldg.gstin
+                obj.pan = ldg.pan
+                obj.state = ldg.state
+                obj.phone = ldg.phone
+                obj.email = ldg.email
+                obj.address = ldg.address
+                obj.is_billwise_on = ldg.is_billwise_on
+                obj.alter_id = max(obj.alter_id, ldg.alter_id)
+            processed += 1
+
+        # 3. Voucher Types
+        existing_vtypes = {
+            vt.name_lower: vt
+            for vt in self.session.execute(
+                select(VoucherType).where(VoucherType.company_id == company.id)
+            ).scalars()
+        }
+        for vt in payload.voucher_types:
+            name = _clean_name(vt.name)
+            if not name:
+                continue
+            key = name.lower()
+            parent = _clean_name(vt.parent_name) or name
+            obj = existing_vtypes.get(key)
+            if obj is None:
+                obj = VoucherType(
+                    company_id=company.id,
+                    guid=vt.guid,
+                    name=name,
+                    name_lower=key,
+                    parent_name=parent,
+                    alter_id=vt.alter_id,
+                )
+                self.session.add(obj)
+                existing_vtypes[key] = obj
+            else:
+                obj.name = name
+                obj.parent_name = parent
+                obj.alter_id = max(obj.alter_id, vt.alter_id)
+            processed += 1
+
+        # 4. Stock Groups
+        existing_sg = {
+            sg.name_lower: sg
+            for sg in self.session.execute(
+                select(StockGroup).where(StockGroup.company_id == company.id)
+            ).scalars()
+        }
+        for sg in payload.stock_groups:
+            name = _clean_name(sg.name)
+            if not name:
+                continue
+            key = name.lower()
+            parent = _clean_name(sg.parent_name) or None
+            obj = existing_sg.get(key)
+            if obj is None:
+                obj = StockGroup(
+                    company_id=company.id,
+                    guid=sg.guid,
+                    name=name,
+                    name_lower=key,
+                    parent_name=parent,
+                    alter_id=sg.alter_id,
+                )
+                self.session.add(obj)
+                existing_sg[key] = obj
+            else:
+                obj.name = name
+                obj.parent_name = parent
+                obj.alter_id = max(obj.alter_id, sg.alter_id)
+            processed += 1
+
+        # 5. Stock Items
+        existing_si = {
+            si.name_lower: si
+            for si in self.session.execute(
+                select(StockItem).where(StockItem.company_id == company.id)
+            ).scalars()
+        }
+        for si in payload.stock_items:
+            name = _clean_name(si.name)
+            if not name:
+                continue
+            key = name.lower()
+            parent = _clean_name(si.parent_name) or None
+            obj = existing_si.get(key)
+            if obj is None:
+                obj = StockItem(
+                    company_id=company.id,
+                    guid=si.guid,
+                    name=name,
+                    name_lower=key,
+                    parent_name=parent,
+                    base_unit=si.base_unit,
+                    opening_qty=si.opening_qty,
+                    opening_rate=si.opening_rate,
+                    opening_value=si.opening_value,
+                    closing_qty=si.closing_qty,
+                    closing_rate=si.closing_rate,
+                    closing_value=si.closing_value,
+                    hsn_code=si.hsn_code,
+                    gst_rate=si.gst_rate,
+                    alter_id=si.alter_id,
+                )
+                self.session.add(obj)
+                existing_si[key] = obj
+            else:
+                obj.name = name
+                obj.parent_name = parent
+                obj.base_unit = si.base_unit or obj.base_unit
+                obj.opening_qty = si.opening_qty
+                obj.opening_rate = si.opening_rate
+                obj.opening_value = si.opening_value
+                obj.closing_qty = si.closing_qty
+                obj.closing_rate = si.closing_rate
+                obj.closing_value = si.closing_value
+                obj.hsn_code = si.hsn_code or obj.hsn_code
+                obj.gst_rate = si.gst_rate if si.gst_rate is not None else obj.gst_rate
+                obj.alter_id = max(obj.alter_id, si.alter_id)
+            processed += 1
+
+        # 6. Stock Valuation Snapshot
+        if payload.stock_snapshot is not None:
+            snap = self.session.execute(
+                select(StockSnapshot).where(
+                    StockSnapshot.company_id == company.id,
+                    StockSnapshot.as_of_date == payload.stock_snapshot.as_of_date,
+                )
+            ).scalar_one_or_none()
+            if snap is None:
+                snap = StockSnapshot(
+                    company_id=company.id,
+                    as_of_date=payload.stock_snapshot.as_of_date,
+                    opening_stock_value=payload.stock_snapshot.opening_stock_value,
+                    closing_stock_value=payload.stock_snapshot.closing_stock_value,
+                )
+                self.session.add(snap)
+            else:
+                snap.opening_stock_value = payload.stock_snapshot.opening_stock_value
+                snap.closing_stock_value = payload.stock_snapshot.closing_stock_value
+
+        self.session.flush()
+
+        # 7. Resolve full Account Group hierarchy -> denormalize onto AccountGroups & Ledgers
+        self.resolve_company_hierarchy(company.id)
+
+        # Update checkpoint
+        company.last_mst_alter_id = max(
+            company.last_mst_alter_id, payload.max_mst_alter_id, payload.company.last_mst_alter_id
+        )
+        company.last_sync_at = _utcnow()
+
+        self.session.add(
+            SyncLog(
+                company_id=company.id,
+                sync_type="masters",
+                records_processed=processed,
+                status="ok",
+                source_host=payload.company.source_host,
+                details=f"full={payload.is_full_sync}, max_mst_alter_id={company.last_mst_alter_id}",
+            )
+        )
+        self.session.flush()
+        return company, processed
+
+    def resolve_company_hierarchy(self, company_id: int) -> None:
+        """Walk every AccountGroup & Ledger parent chain up to Tally's 28 standard groups."""
+        groups = list(
+            self.session.execute(
+                select(AccountGroup).where(AccountGroup.company_id == company_id)
+            ).scalars()
+        )
+        group_map: dict[str, AccountGroup] = {g.name_lower: g for g in groups}
+
+        def resolve_group_info(
+            group_name: Optional[str],
+        ) -> tuple[Optional[str], Optional[str], Optional[str], bool, bool, list[str]]:
+            """Returns (primary_group, top_group, nature, is_revenue, affects_gp, path_list)."""
+            if not group_name:
+                return None, None, None, False, False, []
+
+            visited: set[str] = set()
+            chain: list[str] = []
+            cur_name: Optional[str] = _clean_name(group_name)
+            matched_std: Optional[tuple[str, str, str, bool, bool]] = None
+            explicit_nature: Optional[str] = None
+            explicit_rev: Optional[bool] = None
+            explicit_gp: Optional[bool] = None
+
+            while cur_name:
+                key = cur_name.lower()
+                if key in visited:
+                    break
+                visited.add(key)
+                chain.append(cur_name)
+
+                if key in STANDARD_TALLY_GROUPS and matched_std is None:
+                    matched_std = STANDARD_TALLY_GROUPS[key]
+
+                g_obj = group_map.get(key)
+                if g_obj is not None:
+                    if explicit_nature is None and g_obj.nature:
+                        explicit_nature = g_obj.nature
+                    if explicit_rev is None and g_obj.nature in ("Income", "Expenses"):
+                        explicit_rev = True
+                    if explicit_gp is None and g_obj.affects_gross_profit:
+                        explicit_gp = True
+                    cur_name = _clean_name(g_obj.parent_name) or None
+                else:
+                    # Group is a built-in Tally group not explicitly stored as a row
+                    break
+
+            chain.reverse()
+            if matched_std is not None:
+                p_grp, top_grp, nature, is_rev, aff_gp = matched_std
+                return p_grp, top_grp, nature, is_rev, aff_gp, chain
+
+            # Fallback if completely custom primary group with Tally nature attribute
+            nature = explicit_nature or "Assets"
+            is_rev = explicit_rev if explicit_rev is not None else nature in ("Income", "Expenses")
+            aff_gp = bool(explicit_gp)
+            top_grp = chain[0] if chain else group_name
+            return top_grp, top_grp, nature, is_rev, aff_gp, chain
+
+        for grp in groups:
+            p_grp, top_grp, nature, is_rev, aff_gp, chain = resolve_group_info(grp.name)
+            grp.primary_group = p_grp
+            grp.top_group = top_grp
+            grp.nature = nature
+            grp.is_revenue = is_rev
+            grp.affects_gross_profit = aff_gp
+            grp.hierarchy_path = " > ".join(chain)
+
+        # Now denormalize onto every Ledger
+        ledgers = list(
+            self.session.execute(
+                select(Ledger).where(Ledger.company_id == company_id)
+            ).scalars()
+        )
+        for ldg in ledgers:
+            parent = _clean_name(ldg.parent_group_name)
+            g_obj = group_map.get(parent.lower()) if parent else None
+            ldg.group_id = g_obj.id if g_obj else None
+
+            if parent:
+                p_grp, top_grp, nature, is_rev, aff_gp, chain = resolve_group_info(parent)
+            else:
+                # Special built-in Tally ledger: "Profit & Loss A/c"
+                if ldg.name_lower in ("profit & loss a/c", "profit and loss a/c"):
+                    p_grp, top_grp, nature, is_rev, aff_gp, chain = (
+                        "Reserves & Surplus",
+                        "Capital Account",
+                        "Liabilities",
+                        False,
+                        False,
+                        ["Capital Account", "Profit & Loss A/c"],
+                    )
+                else:
+                    p_grp, top_grp, nature, is_rev, aff_gp, chain = (
+                        None,
+                        None,
+                        None,
+                        False,
+                        False,
+                        [],
+                    )
+
+            ldg.primary_group = p_grp
+            ldg.top_group = top_grp
+            ldg.nature = nature
+            ldg.is_revenue = is_rev
+            ldg.affects_gross_profit = aff_gp
+            ldg.hierarchy_path = " > ".join(chain) if chain else None
+
+            chain_lower = {c.lower() for c in chain}
+            if p_grp:
+                chain_lower.add(p_grp.lower())
+
+            ldg.is_cash_or_bank = bool(chain_lower & CASH_BANK_GROUPS)
+            ldg.is_debtor = bool(chain_lower & DEBTOR_GROUPS)
+            ldg.is_creditor = bool(chain_lower & CREDITOR_GROUPS)
+            ldg.is_gst_ledger = bool(chain_lower & GST_GROUP_NAMES) or any(
+                tok in ldg.name_lower for tok in ("cgst", "sgst", "igst", "utgst", "gst cess")
+            )
+
+        self.session.flush()
+
+    def _resolve_base_voucher_type(
+        self, vch_type_name: str, vtype_parents: dict[str, str]
+    ) -> str:
+        visited: set[str] = set()
+        cur = vch_type_name.strip()
+        while cur:
+            low = cur.lower()
+            if low in STANDARD_BASE_VOUCHER_TYPES:
+                return cur.title() if low not in ("credit note", "debit note") else (
+                    "Credit Note" if low == "credit note" else "Debit Note"
+                )
+            if low in visited:
+                break
+            visited.add(low)
+            nxt = vtype_parents.get(low)
+            if not nxt or nxt.lower() == low:
+                break
+            cur = nxt
+        return vch_type_name.strip()
+
+    def sync_vouchers(self, payload: VouchersSyncRequest) -> tuple[Company, int]:
+        """Idempotently upsert a batch of vouchers, their ledger entries, bills, and inventory."""
+        company = self.get_company_by_guid(payload.company_guid)
+        if company is None:
+            raise ValueError(f"Unknown company_guid '{payload.company_guid}'. Sync masters first.")
+
+        # Lookup maps for fast O(1) resolution
+        ledgers_by_name: dict[str, Ledger] = {
+            l.name_lower: l
+            for l in self.session.execute(
+                select(Ledger).where(Ledger.company_id == company.id)
+            ).scalars()
+        }
+        items_by_name: dict[str, StockItem] = {
+            si.name_lower: si
+            for si in self.session.execute(
+                select(StockItem).where(StockItem.company_id == company.id)
+            ).scalars()
+        }
+        vtype_parents: dict[str, str] = {
+            vt.name_lower: (vt.parent_name or vt.name)
+            for vt in self.session.execute(
+                select(VoucherType).where(VoucherType.company_id == company.id)
+            ).scalars()
+        }
+
+        guids = [v.guid for v in payload.vouchers]
+        existing_vouchers: dict[str, Voucher] = {}
+        if guids:
+            # Query in slices of 500 to stay well within SQLite/Postgres parameter limits
+            for i in range(0, len(guids), 500):
+                batch_guids = guids[i : i + 500]
+                rows = self.session.execute(
+                    select(Voucher).where(
+                        Voucher.company_id == company.id,
+                        Voucher.guid.in_(batch_guids),
+                    )
+                ).scalars()
+                for v in rows:
+                    existing_vouchers[v.guid] = v
+
+        processed = 0
+        max_alter_seen = payload.max_vch_alter_id
+
+        for vp in payload.vouchers:
+            max_alter_seen = max(max_alter_seen, vp.alter_id)
+            base_vtype = self._resolve_base_voucher_type(vp.voucher_type, vtype_parents)
+
+            # Compute gross voucher value = sum of all Debit entries (or Credit entries)
+            total_dr = sum(
+                (abs(e.amount) for e in vp.ledger_entries if e.amount < 0),
+                Decimal("0.00"),
+            )
+            total_cr = sum(
+                (abs(e.amount) for e in vp.ledger_entries if e.amount > 0),
+                Decimal("0.00"),
+            )
+            total_amount = max(total_dr, total_cr)
+
+            v_obj = existing_vouchers.get(vp.guid)
+            if v_obj is None:
+                v_obj = Voucher(
+                    company_id=company.id,
+                    guid=vp.guid,
+                    master_id=vp.master_id,
+                    alter_id=vp.alter_id,
+                    voucher_date=vp.voucher_date,
+                    voucher_type=vp.voucher_type,
+                    base_voucher_type=base_vtype,
+                    voucher_number=vp.voucher_number,
+                    reference=vp.reference,
+                    party_ledger_name=vp.party_ledger_name,
+                    narration=vp.narration,
+                    total_amount=total_amount,
+                    is_cancelled=vp.is_cancelled,
+                    is_optional=vp.is_optional,
+                    is_postdated=vp.is_postdated,
+                    is_deleted=False,
+                )
+                self.session.add(v_obj)
+                self.session.flush()
+                existing_vouchers[vp.guid] = v_obj
+            else:
+                v_obj.master_id = vp.master_id
+                v_obj.alter_id = max(v_obj.alter_id, vp.alter_id)
+                v_obj.voucher_date = vp.voucher_date
+                v_obj.voucher_type = vp.voucher_type
+                v_obj.base_voucher_type = base_vtype
+                v_obj.voucher_number = vp.voucher_number
+                v_obj.reference = vp.reference
+                v_obj.party_ledger_name = vp.party_ledger_name
+                v_obj.narration = vp.narration
+                v_obj.total_amount = total_amount
+                v_obj.is_cancelled = vp.is_cancelled
+                v_obj.is_optional = vp.is_optional
+                v_obj.is_postdated = vp.is_postdated
+                v_obj.is_deleted = False
+                v_obj.synced_at = _utcnow()
+                # Replace child rows cleanly for modified vouchers
+                v_obj.ledger_entries.clear()
+                v_obj.inventory_entries.clear()
+                self.session.flush()
+
+            # Insert Ledger Entries + Bill Allocations
+            for le in vp.ledger_entries:
+                lname = _clean_name(le.ledger_name)
+                if not lname:
+                    continue
+                lkey = lname.lower()
+                l_obj = ledgers_by_name.get(lkey)
+                if l_obj is None:
+                    # Auto-create placeholder ledger so foreign key integrity never breaks
+                    l_obj = Ledger(
+                        company_id=company.id,
+                        name=lname,
+                        name_lower=lkey,
+                        opening_balance=Decimal("0.00"),
+                    )
+                    self.session.add(l_obj)
+                    self.session.flush()
+                    ledgers_by_name[lkey] = l_obj
+
+                amt = Decimal(le.amount).quantize(Decimal("0.01"))
+                dr_amt = abs(amt) if amt < 0 else Decimal("0.00")
+                cr_amt = abs(amt) if amt > 0 else Decimal("0.00")
+
+                vle = VoucherLedgerEntry(
+                    company_id=company.id,
+                    voucher_id=v_obj.id,
+                    voucher_date=vp.voucher_date,
+                    ledger_id=l_obj.id,
+                    ledger_name=l_obj.name,
+                    amount=amt,
+                    debit_amount=dr_amt,
+                    credit_amount=cr_amt,
+                    is_party_ledger=le.is_party_ledger,
+                    cost_centre=le.cost_centre,
+                )
+                self.session.add(vle)
+                self.session.flush()
+
+                for ba in le.bill_allocations:
+                    credit_days = (
+                        ba.credit_period_days
+                        if ba.credit_period_days is not None
+                        else l_obj.credit_period_days
+                    )
+                    due = ba.due_date
+                    if due is None:
+                        if credit_days and ba.bill_type.lower() == "new ref":
+                            due = vp.voucher_date + timedelta(days=credit_days)
+                        else:
+                            due = vp.voucher_date
+                    bill_row = BillAllocation(
+                        company_id=company.id,
+                        voucher_id=v_obj.id,
+                        ledger_entry_id=vle.id,
+                        ledger_id=l_obj.id,
+                        voucher_date=vp.voucher_date,
+                        bill_name=ba.bill_name.strip(),
+                        bill_type=ba.bill_type.strip() or "New Ref",
+                        amount=Decimal(ba.amount).quantize(Decimal("0.01")),
+                        credit_period_days=credit_days,
+                        due_date=due,
+                    )
+                    self.session.add(bill_row)
+
+            # Insert Inventory Entries
+            for ie in vp.inventory_entries:
+                iname = _clean_name(ie.stock_item_name)
+                if not iname:
+                    continue
+                si_obj = items_by_name.get(iname.lower())
+                vie = VoucherInventoryEntry(
+                    company_id=company.id,
+                    voucher_id=v_obj.id,
+                    voucher_date=vp.voucher_date,
+                    stock_item_id=si_obj.id if si_obj else None,
+                    stock_item_name=iname,
+                    godown_name=ie.godown_name,
+                    batch_name=ie.batch_name,
+                    is_inward=ie.is_inward,
+                    quantity=ie.quantity,
+                    unit=ie.unit or (si_obj.base_unit if si_obj else None),
+                    rate=ie.rate,
+                    amount=ie.amount,
+                    discount_pct=ie.discount_pct,
+                )
+                self.session.add(vie)
+
+            processed += 1
+
+        company.last_vch_alter_id = max(company.last_vch_alter_id, max_alter_seen)
+        company.last_sync_at = _utcnow()
+        if payload.source_host:
+            company.source_host = payload.source_host
+
+        self.session.add(
+            SyncLog(
+                company_id=company.id,
+                sync_type="vouchers",
+                records_processed=processed,
+                status="ok",
+                source_host=payload.source_host,
+                details=f"chunk={payload.chunk_label or 'delta'}, max_vch_alter_id={company.last_vch_alter_id}",
+            )
+        )
+        self.session.flush()
+        return company, processed
+
+    def reconcile_vouchers(self, payload: ReconcileVouchersRequest) -> tuple[Company, int]:
+        """Mark vouchers deleted in Tally as soft-deleted in the cloud DB."""
+        company = self.get_company_by_guid(payload.company_guid)
+        if company is None:
+            raise ValueError(f"Unknown company_guid '{payload.company_guid}'.")
+
+        active_set = set(payload.active_guids)
+        stmt = select(Voucher).where(
+            Voucher.company_id == company.id,
+            Voucher.is_deleted.is_(False),
+        )
+        if payload.from_date is not None:
+            stmt = stmt.where(Voucher.voucher_date >= payload.from_date)
+        if payload.to_date is not None:
+            stmt = stmt.where(Voucher.voucher_date <= payload.to_date)
+
+        deleted_count = 0
+        for v in self.session.execute(stmt).scalars():
+            if v.guid not in active_set:
+                v.is_deleted = True
+                deleted_count += 1
+
+        company.last_reconcile_at = _utcnow()
+        self.session.add(
+            SyncLog(
+                company_id=company.id,
+                sync_type="reconcile",
+                records_processed=len(active_set),
+                records_deleted=deleted_count,
+                status="ok",
+                details=f"window={payload.from_date}..{payload.to_date}",
+            )
+        )
+        self.session.flush()
+        return company, deleted_count
+
+    def record_heartbeat(self, hb: AgentHeartbeatRequest) -> AgentHeartbeat:
+        row = self.session.execute(
+            select(AgentHeartbeat).where(AgentHeartbeat.agent_id == hb.agent_id)
+        ).scalar_one_or_none()
+        now = _utcnow()
+        if row is None:
+            row = AgentHeartbeat(
+                agent_id=hb.agent_id,
+                hostname=hb.hostname,
+                tally_online=hb.tally_online,
+                active_endpoints=json.dumps(hb.active_endpoints),
+                loaded_companies=json.dumps(hb.loaded_companies),
+                last_seen_at=now,
+                last_tally_online_at=now if hb.tally_online else None,
+            )
+            self.session.add(row)
+        else:
+            row.hostname = hb.hostname
+            row.tally_online = hb.tally_online
+            row.active_endpoints = json.dumps(hb.active_endpoints)
+            row.loaded_companies = json.dumps(hb.loaded_companies)
+            row.last_seen_at = now
+            if hb.tally_online:
+                row.last_tally_online_at = now
+        self.session.flush()
+        return row
+
+    def is_user_authorized(self, telegram_user_id: int, env_allowed_ids: set[int]) -> bool:
+        if telegram_user_id in env_allowed_ids:
+            return True
+        row = self.session.execute(
+            select(AuthorizedUser).where(
+                AuthorizedUser.telegram_user_id == telegram_user_id,
+                AuthorizedUser.is_active.is_(True),
+            )
+        ).scalar_one_or_none()
+        return row is not None
+
+    def add_authorized_user(
+        self, telegram_user_id: int, full_name: Optional[str] = None, role: str = "owner"
+    ) -> AuthorizedUser:
+        row = self.session.execute(
+            select(AuthorizedUser).where(AuthorizedUser.telegram_user_id == telegram_user_id)
+        ).scalar_one_or_none()
+        if row is None:
+            row = AuthorizedUser(
+                telegram_user_id=telegram_user_id,
+                full_name=full_name,
+                role=role,
+                is_active=True,
+            )
+            self.session.add(row)
+        else:
+            row.is_active = True
+            if full_name:
+                row.full_name = full_name
+            row.role = role
+        self.session.flush()
+        return row

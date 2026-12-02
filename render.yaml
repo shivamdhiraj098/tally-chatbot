@@ -1,0 +1,23 @@
+# 100% Free-Tier Cloud Deployment Blueprint for Render ($0/month forever, no credit card!)
+# Pair with a Free Supabase PostgreSQL database (https://supabase.com — Mumbai ap-south-1, 500 MB free).
+# Render automatically injects RENDER_EXTERNAL_URL, which auto-registers the Telegram Webhook!
+services:
+  - type: web
+    name: tally-ai-cloud
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SYNC_API_KEY
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_TELEGRAM_IDS
+        sync: false
+      - key: RUN_BOT_WITH_API
+        value: "true"
