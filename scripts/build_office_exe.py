@@ -33,11 +33,13 @@ def main() -> None:
     print("Running PyInstaller:", " ".join(cmd))
     subprocess.run(cmd, check=True, cwd=str(ROOT))
 
-    # Copy config template
-    shutil.copy2(
-        ROOT / "sync_agent" / "agent_config.example.yaml",
-        RELEASE_DIR / "agent_config.yaml",
-    )
+    # Copy config template only if not already customized
+    target_cfg = RELEASE_DIR / "agent_config.yaml"
+    if not target_cfg.exists():
+        shutil.copy2(
+            ROOT / "sync_agent" / "agent_config.example.yaml",
+            target_cfg,
+        )
 
     # Create 1-click safe pre-flight test script
     (RELEASE_DIR / "1_TEST_CONNECTION_SAFE.bat").write_text(

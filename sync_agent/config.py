@@ -33,22 +33,7 @@ def load_agent_config(config_path: Optional[str] = None) -> AgentConfig:
     load_dotenv()
     data: dict = {}
 
-    candidates: list[Path] = []
-    if config_path:
-        candidates.append(Path(config_path))
-    if getattr(sys, "frozen", False):
-        candidates.append(Path(sys.executable).resolve().parent / "agent_config.yaml")
-    candidates.extend([Path("agent_config.yaml"), Path("sync_agent/agent_config.yaml")])
-
-    for path in candidates:
-        if path.exists():
-            with path.open("r", encoding="utf-8") as fh:
-                loaded = yaml.safe_load(fh) or {}
-                if isinstance(loaded, dict):
-                    data.update(loaded)
-            break
-
-    # Environment overrides (handy for Docker / CLI / CI)
+    # Environment defaults (only applied when not overridden by explicit config file)
     if os.getenv("CLOUD_API_URL"):
         data["cloud_api_url"] = os.environ["CLOUD_API_URL"].rstrip("/")
     if os.getenv("SYNC_API_KEY"):
@@ -67,5 +52,20 @@ def load_agent_config(config_path: Optional[str] = None) -> AgentConfig:
         data["reconcile_interval_minutes"] = int(os.environ["RECONCILE_INTERVAL_MINUTES"])
     if os.getenv("SYNC_BATCH_SIZE"):
         data["batch_size"] = int(os.environ["SYNC_BATCH_SIZE"])
+
+    candidates: list[Path] = []
+    if config_path:
+        candidates.append(Path(config_path))
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "agent_config.yaml")
+    candidates.extend([Path("agent_config.yaml"), Path("sync_agent/agent_config.yaml")])
+
+    for path in candidates:
+        if path.exists():
+            with path.open("r", encoding="utf-8") as fh:
+                loaded = yaml.safe_load(fh) or {}
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+            break
 
     return AgentConfig(**data)
