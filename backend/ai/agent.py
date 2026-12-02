@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.accounting.engine import TallyAccountingEngine
+from backend.ai.fast_router import try_fast_route
 from backend.ai.tools import build_gemini_tools, execute_tool
 from backend.config import get_settings
 from backend.db.schema import Company
@@ -179,6 +180,7 @@ class TallyAIAgent:
             self.settings.gemini_model,
             self.settings.gemini_fallback_model,
             "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
             "gemini-3.8-flash",
             "gemini-4-hydrogen",
         ]
@@ -187,7 +189,7 @@ class TallyAIAgent:
             if m and m not in models_to_try:
                 models_to_try.append(m)
 
-        # Disable slow thinking tokens for instant <2s mobile replies
+        # Disable slow thinking tokens where supported; always fall back cleanly to plain_config on any 400
         fast_config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             tools=self._tools,
@@ -200,7 +202,7 @@ class TallyAIAgent:
             temperature=0.0,
         )
 
-        last_err: Optional[Exception] = None
+        errors_by_model: list[str] = []
         for model_name in models_to_try:
             for cfg in (fast_config, plain_config):
                 try:
@@ -210,26 +212,26 @@ class TallyAIAgent:
                         config=cfg,
                     )
                 except genai_errors.APIError as exc:
-                    last_err = exc
                     status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-                    msg_low = str(exc).lower()
-                    # If model rejects thinking_budget=0, retry immediately with plain_config
-                    if cfg is fast_config and status_code == 400 and "thinking" in msg_low:
+                    # If fast_config returned 400 (e.g. thinking_budget unsupported), ALWAYS retry plain_config
+                    if cfg is fast_config and status_code == 400:
+                        logger.info("Gemini '%s' rejected thinking_budget=0 (400); retrying standard config...", model_name)
                         continue
+                    short_msg = str(exc).split("\n")[0][:120]
+                    errors_by_model.append(f"{model_name}: {status_code} ({short_msg})")
                     if status_code in (429, 503):
                         logger.warning("Gemini '%s' rate-limited (%s); trying next model...", model_name, status_code)
-                        time.sleep(0.5)
+                        time.sleep(0.3)
                         break
                     logger.warning("Gemini '%s' error (%s): %s", model_name, status_code, exc)
                     break
                 except Exception as exc:
-                    last_err = exc
+                    errors_by_model.append(f"{model_name}: {exc}")
                     logger.warning("Unexpected Gemini error on '%s': %s", model_name, exc)
                     break
 
-        raise RuntimeError(
-            f"Gemini API temporarily unavailable (free-tier rate limit or network issue): {last_err}"
-        )
+        summary = "; ".join(errors_by_model) if errors_by_model else "Unknown error"
+        raise RuntimeError(f"All free-tier Gemini models hit quota or errored [{summary}]")
 
     def ask(self, session: Session, user_message: str, session_key: str = "default") -> str:
         """Process a natural-language question and return text only."""
@@ -240,7 +242,21 @@ class TallyAIAgent:
         self, session: Session, user_message: str, session_key: str = "default"
     ) -> tuple[str, list[tuple[bytes, str]]]:
         """Process a natural-language question and return (text, [matching PNG visual])."""
-        media_out: list[tuple[bytes, str]] = []
+        # Layer 1: Zero-AI Instant Router (~1-2s, 0 Gemini quota spent, full PNG visual attached!)
+        fast_res = try_fast_route(session, user_message)
+        if fast_res is not None:
+            logger.info("Answered via Zero-AI Fast Router in 0 LLM calls: %r", user_message)
+            text_out, media_out = fast_res
+            self._histories[session_key].append(
+                types.Content(role="user", parts=[types.Part.from_text(text=user_message)])
+            )
+            self._histories[session_key].append(
+                types.Content(role="model", parts=[types.Part.from_text(text=text_out)])
+            )
+            return text_out, media_out
+
+        # Layer 2: Gemini AI for complex / custom analytical queries
+        media_out = []
         called_tools: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
 
         if not self.is_configured:

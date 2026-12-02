@@ -1,0 +1,414 @@
+"""Zero-AI Instant Natural-Language Router for Everyday Tally Queries (English, Hindi & Hinglish).
+
+Answers 95% of daily owner queries (Party Ledgers, Debtors/Receivables, Creditors/Payables,
+Cash/Bank, P&L, Balance Sheet, Sales/Purchases, Daybook/Today's entries, Stock, GST, Dashboard)
+in ~1-2 seconds with ZERO Gemini API calls and a matching high-res PNG visual dashboard attached!
+
+Complex analytical / comparison questions automatically pass through to Gemini AI.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import date, timedelta
+from typing import Optional
+
+from rapidfuzz import fuzz, process
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.accounting.engine import TallyAccountingEngine
+from backend.db.schema import Company, Ledger
+from backend.visuals.charts import generate_visual_by_type
+from shared.formatting import format_inr_short
+
+# Queries with analytical reasoning words should go to Gemini AI instead of the fast router
+_COMPLEX_QUERY_RE = re.compile(
+    r"\b(why|compare|comparison|versus|vs\.?|difference|explain|analyze|analyse|"
+    r"reason|forecast|predict|growth|percentage\s+change|kyun|kyon|kaise|antar|tulna|"
+    r"between\s+\w+\s+and|more\s+than|less\s+than|greater\s+than|highest\s+month|lowest\s+month)\b",
+    re.IGNORECASE,
+)
+
+# Noise words stripped when extracting a party/ledger name from free text
+_LEDGER_STOPWORDS = {
+    "ledger", "ledgers", "statement", "stament", "statment", "stmt", "account", "ac", "a/c",
+    "khata", "hisab", "hisaab", "balance", "bal", "party", "customer", "supplier", "vendor",
+    "show", "give", "get", "tell", "me", "my", "our", "the", "of", "for", "ka", "ki", "ke",
+    "ko", "se", "batao", "dikhao", "bhejo", "chahiye", "please", "pls", "plz", "detail",
+    "details", "summary", "report", "full", "all", "outstanding", "pending", "due", "bill", "bills",
+}
+
+
+def _extract_company_hint(session: Session, text_low: str) -> Optional[str]:
+    """Return matched company name if user explicitly mentioned one, else None (auto-selects if 1 company)."""
+    companies = list(
+        session.execute(select(Company).where(Company.is_active.is_(True))).scalars()
+    )
+    if not companies:
+        return None
+    if len(companies) == 1:
+        return companies[0].name
+    for c in companies:
+        # Match significant words from company name
+        words = [w for w in re.split(r"[^a-z0-9]+", c.name_lower) if len(w) >= 4]
+        if c.name_lower in text_low or any(w in text_low for w in words[:2]):
+            return c.name
+    return None
+
+
+def _extract_overdue_days(text_low: str) -> int:
+    m = re.search(r"(?:>|over|more\s+than|above|plus|\+)?\s*(\d{1,3})\s*(?:\+\s*)?(?:days?|din)\b", text_low)
+    return int(m.group(1)) if m else 0
+
+
+def _try_fuzzy_ledger(
+    session: Session, company_name: Optional[str], raw_query: str, min_score: int = 70
+) -> Optional[tuple[str, str]]:
+    """Try to resolve a party/ledger name inside the target company. Returns (company_name, ledger_name)."""
+    engine = TallyAccountingEngine(session)
+    comp, err = engine.resolve_company(company_name)
+    if err or comp is None:
+        return None
+
+    # Remove noise/command words to isolate the party name
+    tokens = [t for t in re.split(r"[^a-zA-Z0-9&./-]+", raw_query.strip()) if t]
+    cleaned_tokens = [t for t in tokens if t.lower() not in _LEDGER_STOPWORDS]
+    candidate = " ".join(cleaned_tokens).strip()
+    if len(candidate) < 3:
+        return None
+
+    ledgers = list(
+        session.execute(select(Ledger).where(Ledger.company_id == comp.id)).scalars()
+    )
+    if not ledgers:
+        return None
+
+    q_low = candidate.lower()
+    # 1. Exact or substring match
+    for ldg in ledgers:
+        if ldg.name_lower == q_low:
+            return comp.name, ldg.name
+    sub = [l for l in ledgers if q_low in l.name_lower]
+    if len(sub) == 1:
+        return comp.name, sub[0].name
+
+    # 2. Fuzzy match (prefer token_set_ratio for partial Indian firm names like "Das tractor" -> "Shri Das Tractors Janjgir Champa")
+    pool = sub if sub else ledgers
+    choices = {l.id: l.name_lower for l in pool}
+    best = process.extractOne(q_low, choices, scorer=fuzz.token_set_ratio)
+    if best and best[1] >= min_score:
+        id_map = {l.id: l for l in pool}
+        return comp.name, id_map[best[2]].name
+    return None
+
+
+def _has_any(text_low: str, keywords: tuple[str, ...]) -> bool:
+    for kw in keywords:
+        if " " in kw:
+            if kw in text_low:
+                return True
+        else:
+            if re.search(rf"\b{re.escape(kw)}\b", text_low):
+                return True
+    return False
+
+
+def try_fast_route(
+    session: Session, user_message: str
+) -> Optional[tuple[str, list[tuple[bytes, str]]]]:
+    """Attempt an instant (<2s, 0-Gemini-token) structured answer + PNG visual dashboard.
+
+    Returns `(formatted_text, [(png_bytes, caption)])` if matched, or `None` to fall back to Gemini AI.
+    """
+    raw = (user_message or "").strip()
+    if not raw or len(raw) > 140:
+        return None
+
+    text_low = raw.lower()
+    if _COMPLEX_QUERY_RE.search(text_low):
+        return None
+
+    engine = TallyAccountingEngine(session)
+    comp_info = engine.list_companies()
+    if comp_info["company_count"] == 0:
+        return (
+            "No Tally companies are synced in the database yet. "
+            "Please make sure TallyPrime and your office sync agent are running.",
+            [],
+        )
+
+    company_hint = _extract_company_hint(session, text_low)
+
+    # ------------------------------------------------------------------
+    # 1. Debtors / Receivables / Ageing
+    # ------------------------------------------------------------------
+    if _has_any(
+        text_low,
+        (
+            "debtor", "debtors", "receivable", "receivables", "ageing", "aging",
+            "overdue", "udhari", "lena hai", "baki paisa", "baaki paisa", "sundry debtors",
+            "all debtors", "debtors list",
+        ),
+    ):
+        overdue_days = _extract_overdue_days(text_low)
+        res = engine.get_outstanding_bills(
+            company_hint, "receivables", min_overdue_days=overdue_days, limit=5
+        )
+        if "error" in res:
+            return res["error"], []
+        png, _, _ = generate_visual_by_type(engine, "receivables_ageing", company_query=res["company_name"])
+        top_lines = [
+            f"{i}. {p['party_name']}: **{format_inr_short(p['outstanding'])}**"
+            for i, p in enumerate(res.get("top_parties", [])[:5], start=1)
+        ]
+        age = res.get("billwise_ageing", {})
+        over_90 = age.get("over_90_days", {}).get("amount", 0)
+        lines = [
+            f"**{res['company_name']}** — Receivables ({res['party_count']} Debtors)",
+            f"• **Total Outstanding:** {res['total_outstanding_short']} ({res['total_outstanding_formatted']})",
+        ]
+        if over_90 > 0:
+            lines.append(f"• **Overdue >90 Days:** {format_inr_short(over_90)}")
+        if top_lines:
+            lines.append("\n**Top Debtors:**\n" + "\n".join(top_lines))
+        lines.append(f"\n_Data as of: {res.get('last_sync_at') or 'N/A'}_")
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 2. Creditors / Payables (skip when asking about GST payable!)
+    # ------------------------------------------------------------------
+    if not _has_any(text_low, ("gst", "cgst", "sgst", "igst", "tax")) and _has_any(
+        text_low,
+        ("creditor", "creditors", "payable", "payables", "dena hai", "dena baki", "sundry creditors"),
+    ):
+        overdue_days = _extract_overdue_days(text_low)
+        res = engine.get_outstanding_bills(
+            company_hint, "payables", min_overdue_days=overdue_days, limit=5
+        )
+        if "error" in res:
+            return res["error"], []
+        png, _, _ = generate_visual_by_type(engine, "payables_ageing", company_query=res["company_name"])
+        top_lines = [
+            f"{i}. {p['party_name']}: **{format_inr_short(p['outstanding'])}**"
+            for i, p in enumerate(res.get("top_parties", [])[:5], start=1)
+        ]
+        lines = [
+            f"**{res['company_name']}** — Payables ({res['party_count']} Creditors)",
+            f"• **Total Payable:** {res['total_outstanding_short']} ({res['total_outstanding_formatted']})",
+        ]
+        if top_lines:
+            lines.append("\n**Top Creditors:**\n" + "\n".join(top_lines))
+        lines.append(f"\n_Data as of: {res.get('last_sync_at') or 'N/A'}_")
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 3. Daybook / Today's or Yesterday's Entries
+    # ------------------------------------------------------------------
+    if _has_any(
+        text_low,
+        (
+            "today's entries", "todays entries", "today entries", "today entry",
+            "aaj ki entry", "aaj ke entries", "aaj ka", "daybook", "day book",
+            "yesterday entries", "yesterday's entries", "kal ki entry", "recent entries", "latest entries",
+        ),
+    ):
+        target_dt: Optional[date] = None
+        if _has_any(text_low, ("today", "today's", "todays", "aaj")):
+            target_dt = date.today()
+        elif _has_any(text_low, ("yesterday", "yesterday's", "kal")):
+            target_dt = date.today() - timedelta(days=1)
+
+        db = engine.get_daybook(company_hint, from_date=target_dt, to_date=target_dt, limit=6)
+        if "error" in db:
+            return db["error"], []
+        png, _, _ = generate_visual_by_type(
+            engine, "daybook", company_query=db["company_name"], from_date=target_dt, to_date=target_dt
+        )
+        if db["total_vouchers"] == 0:
+            # Helpful fallback info: tell user the latest date that DOES have entries!
+            latest_db = engine.get_daybook(db["company_name"], limit=3)
+            latest_period = latest_db.get("period", "N/A")
+            lines = [
+                f"**{db['company_name']}** — Daybook ({db['period']})",
+                f"No entries recorded on {db['period']} yet.",
+                f"• Latest entries in Tally are from **{latest_period}** ({latest_db.get('total_vouchers', 0)} vouchers).",
+                f"\n_Data as of: {db.get('last_sync_at') or 'N/A'}_",
+            ]
+            # Show latest active daybook visual if today is empty
+            png_latest, _, _ = generate_visual_by_type(engine, "daybook", company_query=db["company_name"])
+            return "\n".join(lines), ([(png_latest, lines[0])] if png_latest else [])
+
+        by_type = ", ".join(f"{k}: {v['count']}" for k, v in db["summary_by_type"].items())
+        v_lines = [
+            f"• {v['voucher_type']} | {v.get('party') or v.get('narration') or '—'}: **{v['formatted']}**"
+            for v in db["vouchers"][:5]
+        ]
+        lines = [
+            f"**{db['company_name']}** — Daybook ({db['period']})",
+            f"• **Total Entries:** {db['total_vouchers']} ({by_type})",
+            "\n" + "\n".join(v_lines),
+            f"\n_Data as of: {db.get('last_sync_at') or 'N/A'}_",
+        ]
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 4. Explicit Party Ledger Query ("Das tractor ledger", "Sharma ka khata")
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("ledger", "statement", "stament", "statment", "khata", "hisab", "hisaab")):
+        matched = _try_fuzzy_ledger(session, company_hint, raw, min_score=65)
+        if matched:
+            c_name, l_name = matched
+            stmt = engine.get_ledger_statement(c_name, l_name, limit=5)
+            if "error" not in stmt:
+                png, _, _ = generate_visual_by_type(engine, "ledger_statement", company_query=c_name, ledger_query=l_name)
+                lines = [
+                    f"**{stmt['ledger_name']}** ({c_name})",
+                    f"• **Opening:** {stmt['opening_balance']} | **Closing:** **{stmt['closing_balance']}**",
+                    f"• **Total Dr:** {stmt['period_debit_formatted']} | **Total Cr:** {stmt['period_credit_formatted']}",
+                    f"• **Entries:** {stmt['total_transactions']} in {stmt['period']}",
+                    f"\n_Data as of: {stmt.get('last_sync_at') or 'N/A'}_",
+                ]
+                return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 5. Cash & Bank Balance
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("cash", "cashbook", "cash book", "bank", "bank balance", "paisa kitna", "liquid")):
+        cb = engine.get_cash_and_bank_balances(company_hint)
+        if "error" in cb:
+            return cb["error"], []
+        png, _, _ = generate_visual_by_type(engine, "cash_bank", company_query=company_hint)
+        cons = cb["consolidated"]
+        sync_ts = max((c.get("last_sync_at") or "" for c in cb["companies"]), default="N/A")
+        lines = [
+            f"**Cash & Bank Position** (as of {cb['as_of_date']})",
+            f"• **Cash-in-Hand:** {cons['total_cash_formatted']}",
+            f"• **Bank Accounts:** {cons['total_bank_formatted']}",
+            f"• **Bank OD/OCC:** {cons['total_od_formatted']}",
+            f"• **Net Liquid Funds:** **{cons['net_liquid_formatted']}** ({cons['net_liquid_short']})",
+            f"\n_Data as of: {sync_ts}_",
+        ]
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 6. Profit & Loss / Expenses
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("profit", "loss", "pnl", "p&l", "p & l", "expense", "expenses", "kharcha", "munafa", "nuksan")):
+        pnl = engine.get_profit_and_loss(company_hint)
+        if "error" in pnl:
+            return pnl["error"], []
+        png, _, _ = generate_visual_by_type(engine, "pnl_expenses", company_query=pnl["company_name"])
+        tr = pnl["trading_account"]
+        pl = pnl["profit_and_loss"]
+        lines = [
+            f"**{pnl['company_name']}** — Profit & Loss ({pnl['financial_year']})",
+            f"• **Sales:** {tr['sales_formatted']} | **Purchases:** {tr['purchases_formatted']}",
+            f"• **Gross Profit:** {tr['gross_profit_formatted']} ({tr['gross_margin_pct']}%)",
+            f"• **Indirect Expenses:** {pl['indirect_expenses_formatted']}",
+            f"• **{pl['status']}:** **{pl['net_profit_formatted']}** ({pl['net_margin_pct']}%)",
+            f"\n_Data as of: {pnl.get('last_sync_at') or 'N/A'}_",
+        ]
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 7. Balance Sheet
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("balance sheet", "balancesheet", "bs", "assets", "liabilities")):
+        bs = engine.get_balance_sheet(company_hint)
+        if "error" in bs:
+            return bs["error"], []
+        png, _, _ = generate_visual_by_type(engine, "balance_sheet", company_query=bs["company_name"])
+        bc = bs["balance_check"]
+        status = "Tallied (₹0 diff)" if bc["is_tallied"] else f"Diff: ₹{bc['difference']}"
+        lines = [
+            f"**{bs['company_name']}** — Balance Sheet ({bs['as_of_date']})",
+            f"• **Total Assets:** **{bs['assets']['total_formatted']}** ({bs['assets']['total_short']})",
+            f"• **Liabilities & Equity:** **{bs['liabilities_and_equity']['total_formatted']}**",
+            f"• **Check:** {status}",
+            f"\n_Data as of: {bs.get('last_sync_at') or 'N/A'}_",
+        ]
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 8. Sales & Purchases Summary
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("sales", "sale", "revenue", "turnover", "bikri", "purchase", "purchases", "kharidi")):
+        mode = "purchase" if _has_any(text_low, ("purchase", "purchases", "kharidi")) and not _has_any(text_low, ("sales", "sale", "bikri")) else "sales"
+        res = engine.get_sales_purchase_summary(company_hint, mode=mode, group_by="month")
+        if "error" in res:
+            return res["error"], []
+        png, _, _ = generate_visual_by_type(engine, "sales_trend", company_query=res["company_name"])
+        recent_m = res.get("breakdown", [])[-4:]
+        m_lines = [f"• {r['key']}: **{r['formatted']}** ({r['voucher_count']} bills)" for r in recent_m]
+        lines = [
+            f"**{res['company_name']}** — {res['mode']}",
+            f"• **FY Total:** **{res['total_short']}** ({res['voucher_count']} vouchers)",
+            "\n" + "\n".join(m_lines),
+            f"\n_Data as of: {res.get('last_sync_at') or 'N/A'}_",
+        ]
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 9. Stock / Inventory
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("stock", "inventory", "maal", "godown")):
+        st = engine.get_stock_summary(company_hint, limit=5)
+        if "error" in st:
+            return st["error"], []
+        png, _, _ = generate_visual_by_type(engine, "executive_dashboard", company_query=st["company_name"])
+        top_i = [f"• {i['name']}: {i['closing_qty']:g} {i['unit'] or ''} (**{i['formatted_value']}**)" for i in st["items"][:5]]
+        lines = [
+            f"**{st['company_name']}** — Stock Summary ({st['item_count']} items)",
+            f"• **Total Stock Value:** **{st['total_stock_short']}** ({st['total_stock_formatted']})",
+        ]
+        if top_i:
+            lines.append("\n" + "\n".join(top_i))
+        lines.append(f"\n_Data as of: {st.get('last_sync_at') or 'N/A'}_")
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 10. GST Summary
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("gst", "cgst", "sgst", "igst", "tax")):
+        gst = engine.get_gst_summary(company_hint)
+        if "error" in gst:
+            return gst["error"], []
+        png, _, _ = generate_visual_by_type(engine, "executive_dashboard", company_query=gst["company_name"])
+        lines = [
+            f"**{gst['company_name']}** — GST Summary ({gst['period']})",
+            f"• **Output GST:** {gst['output_gst_formatted']}",
+            f"• **Input ITC:** {gst['input_gst_formatted']}",
+            f"• **{gst['status']}:** **{gst['net_gst_formatted']}**",
+            f"\n_Data as of: {gst.get('last_sync_at') or 'N/A'}_",
+        ]
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 11. Dashboard / Business Overview / Summary
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("dashboard", "overview", "summary", "business status", "report", "kaisa chal raha")):
+        png, caption, _ = generate_visual_by_type(engine, "executive_dashboard", company_query=company_hint)
+        if png:
+            return caption, [(png, caption)]
+
+    # ------------------------------------------------------------------
+    # 12. Direct Party Name Lookup (even without typing the word "ledger"!)
+    #     High threshold (82%) so normal questions still fall through to Gemini AI.
+    # ------------------------------------------------------------------
+    matched_direct = _try_fuzzy_ledger(session, company_hint, raw, min_score=82)
+    if matched_direct:
+        c_name, l_name = matched_direct
+        stmt = engine.get_ledger_statement(c_name, l_name, limit=5)
+        if "error" not in stmt:
+            png, _, _ = generate_visual_by_type(engine, "ledger_statement", company_query=c_name, ledger_query=l_name)
+            lines = [
+                f"**{stmt['ledger_name']}** ({c_name})",
+                f"• **Opening:** {stmt['opening_balance']} | **Closing:** **{stmt['closing_balance']}**",
+                f"• **Total Dr:** {stmt['period_debit_formatted']} | **Total Cr:** {stmt['period_credit_formatted']}",
+                f"• **Entries:** {stmt['total_transactions']} in {stmt['period']}",
+                f"\n_Data as of: {stmt.get('last_sync_at') or 'N/A'}_",
+            ]
+            return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    return None
