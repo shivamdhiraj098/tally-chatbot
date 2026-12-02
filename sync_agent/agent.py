@@ -53,13 +53,12 @@ logging.basicConfig(
 logger = logging.getLogger("tally_sync_agent")
 
 
-def _month_ranges(start_date: date, end_date: date) -> list[tuple[date, date]]:
-    """Split [start_date, end_date] into monthly chunks for safe initial Tally sync."""
+def _date_chunks(start_date: date, end_date: date, chunk_days: int = 7) -> list[tuple[date, date]]:
+    """Split [start_date, end_date] into 7-day chunks so huge Tally companies never time out."""
     ranges: list[tuple[date, date]] = []
     cur = start_date
     while cur <= end_date:
-        last_day = calendar.monthrange(cur.year, cur.month)[1]
-        chunk_end = min(date(cur.year, cur.month, last_day), end_date)
+        chunk_end = min(cur + timedelta(days=chunk_days - 1), end_date)
         ranges.append((cur, chunk_end))
         cur = chunk_end + timedelta(days=1)
     return ranges
@@ -155,9 +154,9 @@ class TallySyncAgent:
             if is_first_sync or cloud_vch_id == 0:
                 start_dt = comp.books_from or comp.starting_from or get_indian_fy()[0]
                 end_dt = date.today()
-                chunks = _month_ranges(start_dt, end_dt)
+                chunks = _date_chunks(start_dt, end_dt, chunk_days=7)
                 logger.info(
-                    "Initial chunked voucher sync for '%s': %s to %s (%d monthly chunks)...",
+                    "Initial chunked voucher sync for '%s': %s to %s (%d weekly chunks)...",
                     comp.name,
                     start_dt,
                     end_dt,

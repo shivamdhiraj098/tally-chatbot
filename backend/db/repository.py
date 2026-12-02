@@ -644,6 +644,8 @@ class TallyRepository:
         processed = 0
         max_alter_seen = payload.max_vch_alter_id
 
+        # Pass 1: Upsert all Voucher headers in this batch & flush ONCE so v_obj.id is populated
+        voucher_objs: list[tuple] = []
         for vp in payload.vouchers:
             max_alter_seen = max(max_alter_seen, vp.alter_id)
             base_vtype = self._resolve_base_voucher_type(vp.voucher_type, vtype_parents)
@@ -680,7 +682,6 @@ class TallyRepository:
                     is_deleted=False,
                 )
                 self.session.add(v_obj)
-                self.session.flush()
                 existing_vouchers[vp.guid] = v_obj
             else:
                 v_obj.master_id = vp.master_id
@@ -698,12 +699,15 @@ class TallyRepository:
                 v_obj.is_postdated = vp.is_postdated
                 v_obj.is_deleted = False
                 v_obj.synced_at = _utcnow()
-                # Replace child rows cleanly for modified vouchers
                 v_obj.ledger_entries.clear()
                 v_obj.inventory_entries.clear()
-                self.session.flush()
 
-            # Insert Ledger Entries + Bill Allocations
+            voucher_objs.append((vp, v_obj))
+
+        self.session.flush()  # 1st batched flush: assigns v_obj.id & clears old children
+
+        # Pass 2: Attach all Ledger Entries, Bill Allocations & Inventory Entries, then flush ONCE
+        for vp, v_obj in voucher_objs:
             for le in vp.ledger_entries:
                 lname = _clean_name(le.ledger_name)
                 if not lname:
@@ -711,7 +715,6 @@ class TallyRepository:
                 lkey = lname.lower()
                 l_obj = ledgers_by_name.get(lkey)
                 if l_obj is None:
-                    # Auto-create placeholder ledger so foreign key integrity never breaks
                     l_obj = Ledger(
                         company_id=company.id,
                         name=lname,
@@ -738,8 +741,7 @@ class TallyRepository:
                     is_party_ledger=le.is_party_ledger,
                     cost_centre=le.cost_centre,
                 )
-                self.session.add(vle)
-                self.session.flush()
+                v_obj.ledger_entries.append(vle)
 
                 for ba in le.bill_allocations:
                     credit_days = (
@@ -756,7 +758,7 @@ class TallyRepository:
                     bill_row = BillAllocation(
                         company_id=company.id,
                         voucher_id=v_obj.id,
-                        ledger_entry_id=vle.id,
+                        ledger_entry=vle,
                         ledger_id=l_obj.id,
                         voucher_date=vp.voucher_date,
                         bill_name=ba.bill_name.strip(),
@@ -765,9 +767,8 @@ class TallyRepository:
                         credit_period_days=credit_days,
                         due_date=due,
                     )
-                    self.session.add(bill_row)
+                    vle.bill_allocations.append(bill_row)
 
-            # Insert Inventory Entries
             for ie in vp.inventory_entries:
                 iname = _clean_name(ie.stock_item_name)
                 if not iname:
@@ -788,9 +789,11 @@ class TallyRepository:
                     amount=ie.amount,
                     discount_pct=ie.discount_pct,
                 )
-                self.session.add(vie)
+                v_obj.inventory_entries.append(vie)
 
             processed += 1
+
+        self.session.flush()  # 2nd batched flush: inserts all entries & bills in bulk
 
         company.last_vch_alter_id = max(company.last_vch_alter_id, max_alter_seen)
         company.last_sync_at = _utcnow()

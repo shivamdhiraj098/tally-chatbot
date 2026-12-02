@@ -21,7 +21,7 @@ class AgentConfig(BaseModel):
     tally_endpoints: list[str] = Field(default_factory=lambda: ["http://localhost:9000"])
     poll_interval_seconds: int = 60
     reconcile_interval_minutes: int = 30
-    batch_size: int = 500
+    batch_size: int = 150
     tally_probe_timeout_seconds: float = 3.0
     tally_fetch_timeout_seconds: float = 120.0
     inter_chunk_delay_seconds: float = 0.5
