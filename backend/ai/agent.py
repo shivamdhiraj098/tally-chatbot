@@ -43,9 +43,12 @@ STRICT RULES:
    - Reply in the same language the user writes in (English, Hindi, or Hinglish).
    - Answer ONLY what was asked — no extra analysis, no unsolicited breakdowns, no long paragraphs. Keep replies to 2-6 short lines unless the user asks for details.
    - Use Indian Rupee formatting (₹12,45,670 / ₹12.46 Lakh / ₹1.25 Cr).
-5. IF YOU CANNOT ANSWER:
+5. VISUAL DASHBOARDS:
+   - Whenever the user asks for a dashboard, chart, graph, visual, or "dashboard / chart dikhao", call `generate_dashboard_chart`.
+   - When `image_attached: true` is returned, keep your text reply to 2-3 ultra-short takeaway lines since the visual chart already shows the full breakdown.
+6. IF YOU CANNOT ANSWER:
    - If data is missing, a company/ledger isn't synced, or a feature isn't supported (e.g. Payroll, e-Way Bill, or editing Tally), clearly explain WHY in 1-2 plain sentences.
-6. DATA FRESHNESS:
+7. DATA FRESHNESS:
    - End with a single short line: `_Data as of: <last_sync_at>_`"""
 
 
@@ -128,14 +131,23 @@ class TallyAIAgent:
         )
 
     def ask(self, session: Session, user_message: str, session_key: str = "default") -> str:
-        """Process a natural-language question using Gemini + live DB tools."""
+        """Process a natural-language question and return text only."""
+        text, _media = self.ask_with_media(session, user_message, session_key=session_key)
+        return text
+
+    def ask_with_media(
+        self, session: Session, user_message: str, session_key: str = "default"
+    ) -> tuple[str, list[tuple[bytes, str]]]:
+        """Process a natural-language question using Gemini + live DB tools + optional PNG charts."""
+        media_out: list[tuple[bytes, str]] = []
         if not self.is_configured:
             return (
                 "Gemini API key is not configured yet.\n\n"
                 "1. Get a free API key at https://aistudio.google.com/apikey\n"
                 "2. Set GEMINI_API_KEY in your .env file and restart.\n\n"
-                "Tip: Meanwhile, quick commands like /companies, /overview, /cash, /pnl, and /bs "
-                "work immediately without an AI key!"
+                "Tip: Meanwhile, instant commands like /dashboard, /overview, /cash, /pnl, and /bs "
+                "work immediately without an AI key!",
+                media_out,
             )
 
         history = list(self._histories[session_key])
@@ -170,7 +182,7 @@ class TallyAIAgent:
                 t_name = fc.name
                 t_args = dict(fc.args) if fc.args else {}
                 logger.info("AI calling tool: %s(%s)", t_name, t_args)
-                result = execute_tool(session, t_name, t_args)
+                result = execute_tool(session, t_name, t_args, media_out=media_out)
                 tool_response_parts.append(
                     types.Part.from_function_response(
                         name=t_name,
@@ -186,7 +198,7 @@ class TallyAIAgent:
             )
 
         if not final_text:
-            final_text = "I couldn't generate a summary for that query. Please try rephrasing."
+            final_text = media_out[0][1] if media_out else "I couldn't generate a summary for that query. Please try rephrasing."
 
         # Store only compact user question + final assistant text in conversation memory
         # (keeps free-tier token usage minimal on follow-up turns!)
@@ -194,4 +206,4 @@ class TallyAIAgent:
         self._histories[session_key].append(
             types.Content(role="model", parts=[types.Part.from_text(text=final_text)])
         )
-        return final_text
+        return final_text, media_out

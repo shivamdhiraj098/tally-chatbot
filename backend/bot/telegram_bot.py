@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 from typing import Optional
 
@@ -23,6 +24,7 @@ from backend.ai.agent import TallyAIAgent
 from backend.config import get_settings
 from backend.db.engine import get_db_session, init_db
 from backend.db.repository import TallyRepository
+from backend.visuals.charts import generate_visual_by_type
 
 logger = logging.getLogger("tally_telegram_bot")
 
@@ -109,6 +111,12 @@ class TallyTelegramBot:
             "• Show Sharma Infrastructure's ledger statement\n"
             "• Compare monthly sales of Bharat Steel\n"
             "• What is our GST summary for Bharat Steel?\n\n"
+            "Visual Dashboards (Instant PNG Images):\n"
+            "/dashboard [company] — Full CEO visual dashboard\n"
+            "/saleschart [company] — Monthly Sales vs Purchases & top customers\n"
+            "/ageing [company] — Overdue Receivables ageing & top debtors\n"
+            "/cashchart [company] — Cash, Bank & OD accounts visual\n"
+            "/pnlchart [company] — Profit & Loss & top expenses chart\n\n"
             "Instant Quick Commands (zero AI wait):\n"
             "/overview — Consolidated CEO snapshot (all companies)\n"
             "/companies — Synced companies & last sync times\n"
@@ -294,8 +302,48 @@ class TallyTelegramBot:
         self.ai_agent.clear_history(chat_id)
         await self._send(update, "Conversation memory cleared. Ask me a fresh question!")
 
+    async def _send_visual_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, chart_type: str
+    ) -> None:
+        if not await self._guard(update):
+            return
+        if not update.effective_message or not update.effective_chat:
+            return
+        query = " ".join(context.args).strip() if context.args else None
+        await context.bot.send_chat_action(
+            chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_PHOTO
+        )
+
+        def _render():
+            with get_db_session() as session:
+                eng = TallyAccountingEngine(session)
+                return generate_visual_by_type(eng, chart_type=chart_type, company_query=query)
+
+        png_bytes, caption, _summary = await asyncio.to_thread(_render)
+        if png_bytes is None:
+            await self._send(update, caption)
+            return
+        bio = io.BytesIO(png_bytes)
+        bio.name = f"{chart_type}.png"
+        await update.effective_message.reply_photo(photo=bio, caption=caption[:1000])
+
+    async def cmd_dashboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._send_visual_command(update, context, "executive_dashboard")
+
+    async def cmd_saleschart(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._send_visual_command(update, context, "sales_trend")
+
+    async def cmd_ageing(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._send_visual_command(update, context, "receivables_ageing")
+
+    async def cmd_cashchart(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._send_visual_command(update, context, "cash_bank")
+
+    async def cmd_pnlchart(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._send_visual_command(update, context, "pnl_expenses")
+
     # ------------------------------------------------------------------
-    # Free-Form Natural Language Question Handler (Gemini AI)
+    # Free-Form Natural Language Question Handler (Gemini AI + Visuals)
     # ------------------------------------------------------------------
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
@@ -308,19 +356,33 @@ class TallyTelegramBot:
 
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
 
-        def _run_ai() -> str:
+        def _run_ai() -> tuple[str, list[tuple[bytes, str]]]:
             with get_db_session() as session:
-                return self.ai_agent.ask(session, question, session_key=chat_id)
+                return self.ai_agent.ask_with_media(session, question, session_key=chat_id)
 
         try:
-            answer = await asyncio.to_thread(_run_ai)
+            answer, images = await asyncio.to_thread(_run_ai)
         except Exception as exc:
             logger.exception("AI answer failed for chat_id=%s", chat_id)
             answer = (
                 f"Sorry, I couldn't complete that AI query right now ({exc}).\n"
-                "You can still use instant commands like /overview, /cash, /pnl, or /bs."
+                "You can still use instant commands like /dashboard, /overview, /cash, /pnl, or /bs."
             )
-        await self._send(update, answer)
+            images = []
+
+        if images:
+            if len(images) == 1 and len(answer) <= 1000:
+                bio = io.BytesIO(images[0][0])
+                bio.name = "dashboard.png"
+                await update.effective_message.reply_photo(photo=bio, caption=answer)
+            else:
+                for idx, (png_bytes, cap) in enumerate(images, start=1):
+                    bio = io.BytesIO(png_bytes)
+                    bio.name = f"chart_{idx}.png"
+                    await update.effective_message.reply_photo(photo=bio, caption=cap[:1000])
+                await self._send(update, answer)
+        else:
+            await self._send(update, answer)
 
     def build_application(self) -> Application:
         token = self.settings.telegram_bot_token
@@ -333,6 +395,11 @@ class TallyTelegramBot:
         app = Application.builder().token(token).build()
         app.add_handler(CommandHandler("myid", self.cmd_myid))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_start))
+        app.add_handler(CommandHandler("dashboard", self.cmd_dashboard))
+        app.add_handler(CommandHandler("saleschart", self.cmd_saleschart))
+        app.add_handler(CommandHandler("ageing", self.cmd_ageing))
+        app.add_handler(CommandHandler("cashchart", self.cmd_cashchart))
+        app.add_handler(CommandHandler("pnlchart", self.cmd_pnlchart))
         app.add_handler(CommandHandler("companies", self.cmd_companies))
         app.add_handler(CommandHandler("status", self.cmd_status))
         app.add_handler(CommandHandler("overview", self.cmd_overview))

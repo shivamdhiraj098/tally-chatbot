@@ -244,6 +244,37 @@ def build_gemini_tools() -> list[types.Tool]:
             ),
         ),
         types.FunctionDeclaration(
+            name="generate_dashboard_chart",
+            description=(
+                "Generate a high-resolution PNG visual dashboard or chart to send directly to the user on Telegram. "
+                "Use whenever the user asks for a dashboard, chart, graph, visual report, or 'chart dikhao / dashboard bhejo'. "
+                "chart_type options: 'executive_dashboard' (full CEO KPIs + trends), 'sales_trend' (monthly sales vs purchases + top customers), "
+                "'receivables_ageing' (debtors overdue ageing + top debtors), 'payables_ageing' (creditors ageing + top creditors), "
+                "'cash_bank' (cash, bank & OD accounts visual), 'pnl_expenses' (P&L summary + top expenses)."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "chart_type": types.Schema(
+                        type=types.Type.STRING,
+                        description=(
+                            "One of: executive_dashboard, sales_trend, receivables_ageing, "
+                            "payables_ageing, cash_bank, pnl_expenses"
+                        ),
+                    ),
+                    "company_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional company name (omit or 'all' for consolidated/default).",
+                    ),
+                    "as_of_date": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional YYYY-MM-DD date (defaults to today).",
+                    ),
+                },
+                required=["chart_type"],
+            ),
+        ),
+        types.FunctionDeclaration(
             name="run_safe_readonly_sql",
             description=(
                 "Fallback tool ONLY when none of the specialized accounting tools can answer a custom analytical "
@@ -268,12 +299,31 @@ def build_gemini_tools() -> list[types.Tool]:
     return [types.Tool(function_declarations=declarations)]
 
 
-def execute_tool(session: Session, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+def execute_tool(
+    session: Session,
+    tool_name: str,
+    args: dict[str, Any],
+    media_out: Optional[list[tuple[bytes, str]]] = None,
+) -> dict[str, Any]:
     """Dispatch a Gemini function call to TallyAccountingEngine safely."""
     engine = TallyAccountingEngine(session)
     args = args or {}
 
     try:
+        if tool_name == "generate_dashboard_chart":
+            from backend.visuals.charts import generate_visual_by_type
+
+            png_bytes, caption, summary = generate_visual_by_type(
+                engine,
+                chart_type=str(args.get("chart_type") or "executive_dashboard"),
+                company_query=args.get("company_name"),
+                as_of_date=_opt_date(args.get("as_of_date")),
+            )
+            if png_bytes is None:
+                return summary
+            if media_out is not None:
+                media_out.append((png_bytes, caption))
+            return {**summary, "image_attached": True}
         if tool_name == "list_companies":
             return engine.list_companies()
         if tool_name == "get_multi_company_overview":
