@@ -82,7 +82,6 @@ class TallyAIAgent:
             "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
-            "gemini-2.5-flash",
         ]
         # Deduplicate while preserving order
         models_to_try: list[str] = []

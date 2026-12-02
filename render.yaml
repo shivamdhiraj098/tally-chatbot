@@ -6,7 +6,7 @@ services:
     name: tally-ai-cloud
     runtime: docker
     plan: free
-    region: singapore
+    region: oregon
     healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
