@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import hashlib
 import hmac
 import logging
 import os
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -115,6 +117,8 @@ async def lifespan(app: FastAPI):
     app.state.bot_app = None
     app.state.webhook_secret = webhook_secret
     app.state.telegram_mode = telegram_mode
+    app.state.seen_update_ids = OrderedDict()
+    app.state.bg_tasks = set()
 
     if has_token and (webhook_base or settings.run_bot_with_api):
         from backend.bot.telegram_bot import TallyTelegramBot
@@ -203,9 +207,31 @@ def create_app() -> FastAPI:
         from telegram import Update
 
         payload = await request.json()
+        update_id = payload.get("update_id")
+
+        # Deduplicate retried updates so the bot NEVER replies twice to the same message
+        seen: OrderedDict = app.state.seen_update_ids
+        if update_id is not None:
+            if update_id in seen:
+                logger.info("Ignoring duplicate Telegram update_id=%s", update_id)
+                return {"ok": True}
+            seen[update_id] = True
+            while len(seen) > 2000:
+                seen.popitem(last=False)
+
         update = Update.de_json(payload, bot_app.bot)
         if update is not None:
-            await bot_app.process_update(update)
+            # Return 200 OK to Telegram immediately (<5ms) so Telegram never times out & retries!
+            async def _process_safe(upd: Update) -> None:
+                try:
+                    await bot_app.process_update(upd)
+                except Exception:
+                    logger.exception("Background Telegram update %s failed", upd.update_id)
+
+            task = asyncio.create_task(_process_safe(update))
+            app.state.bg_tasks.add(task)
+            task.add_done_callback(app.state.bg_tasks.discard)
+
         return {"ok": True}
 
     # ------------------------------------------------------------------

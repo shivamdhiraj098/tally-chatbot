@@ -69,6 +69,43 @@ def test_all_visual_dashboards_produce_valid_png(seeded_session, chart_type, com
     assert "error" not in summary
 
 
+def test_ledger_balance_sheet_and_daybook_visuals(seeded_session):
+    eng = TallyAccountingEngine(seeded_session)
+    for ct, kwargs in [
+        ("ledger_statement", {"company_query": "Bharat Steel", "ledger_query": "Sharma Infra"}),
+        ("balance_sheet", {"company_query": "Bharat Steel", "as_of_date": date(2026, 12, 2)}),
+        ("daybook", {"company_query": "Bharat Steel"}),
+    ]:
+        png, caption, summary = generate_visual_by_type(eng, chart_type=ct, **kwargs)
+        assert png is not None and png.startswith(PNG_MAGIC)
+        assert len(png) > 15_000
+        assert caption and "error" not in summary
+
+
+def test_auto_render_visual_matches_called_tool(seeded_session):
+    from backend.ai.agent import _auto_render_visual_for_tools
+
+    res = _auto_render_visual_for_tools(
+        seeded_session,
+        [("get_ledger_statement", {"company_name": "Bharat Steel", "ledger_name": "Sharma Infra"}, {"ledger_name": "Sharma Infrastructure Pvt Ltd"})],
+    )
+    assert res is not None and res[0].startswith(PNG_MAGIC)
+
+
+def test_markdown_to_telegram_html_and_caption_trim():
+    from backend.bot.telegram_bot import markdown_to_telegram_html, trim_for_caption
+
+    html_out = markdown_to_telegram_html("**Kushal Agro** — _Data as of: 2026-12-02_ <script>")
+    assert "<b>Kushal Agro</b>" in html_out
+    assert "<i>Data as of: 2026-12-02</i>" in html_out
+    assert "&lt;script&gt;" in html_out
+    assert "**" not in html_out
+
+    long_text = "\n".join(f"Line {i}: ₹1,00,000" for i in range(100))
+    trimmed = trim_for_caption(long_text, max_len=500)
+    assert len(trimmed) <= 500
+
+
 def test_ai_tool_generate_dashboard_chart_collects_media(seeded_session):
     tools = build_gemini_tools()
     names = {fd.name for fd in tools[0].function_declarations}

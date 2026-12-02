@@ -1,8 +1,10 @@
-"""Google Gemini Financial Analyst Agent (Free-Tier Friendly & Zero-Hallucination).
+"""Fast Google Gemini Financial Analyst Agent with Auto-Contextual PNG Dashboards.
 
-Uses the official `google-genai` SDK with deterministic Tally accounting tool-calling,
-multi-turn chat memory (bounded for free-tier token efficiency), automatic 429 retry,
-and fallback from primary to lite Gemini model if quota is temporarily busy.
+Optimizations for sub-5s mobile Telegram UX:
+1. Fast `gemini-3.5-flash-lite` primary model with `thinking_budget=0` (no 20s thinking stall).
+2. Pre-injects synced company names into the system prompt (eliminates wasted `list_companies` round).
+3. Auto-attaches the matching PNG visual dashboard for EVERY data answer with ZERO extra LLM round!
+4. Enforces concise (<750 char) replies so text + visual always fit in ONE single Telegram message.
 """
 
 from __future__ import annotations
@@ -16,44 +18,137 @@ from typing import Any, Optional
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend.accounting.engine import TallyAccountingEngine
 from backend.ai.tools import build_gemini_tools, execute_tool
 from backend.config import get_settings
-from shared.formatting import fy_label, get_indian_fy
+from backend.db.schema import Company
+from backend.visuals.charts import generate_visual_by_type
+from shared.formatting import fy_label, get_indian_fy, parse_tally_date
 
 logger = logging.getLogger(__name__)
 
 
-def _build_system_instruction() -> str:
+def _get_company_context_line(session: Session) -> str:
+    """1 fast query so Gemini immediately knows available companies without burning an extra tool round."""
+    companies = list(
+        session.execute(
+            select(Company).where(Company.is_active.is_(True)).order_by(Company.name)
+        ).scalars()
+    )
+    if not companies:
+        return "Synced companies: NONE YET (0 companies in database)."
+    parts = []
+    for c in companies:
+        ts = c.last_sync_at.strftime("%Y-%m-%d %H:%M UTC") if c.last_sync_at else "unknown"
+        parts.append(f"'{c.name}' (last synced {ts})")
+    return f"Synced companies ({len(companies)}): " + ", ".join(parts)
+
+
+def _build_system_instruction(company_context: str) -> str:
     today = date.today()
     fy_start, fy_end = get_indian_fy(today)
-    return f"""You are an expert, trustworthy Indian Chartered Accountant & Business Financial Assistant connected read-only to the owner's multi-company TallyPrime database.
+    return f"""You are a fast, accurate Indian Business Financial Assistant connected read-only to the owner's TallyPrime database.
 
 Today's date: {today.isoformat()}
 Current Indian Financial Year: {fy_label(today)} ({fy_start.isoformat()} to {fy_end.isoformat()})
+{company_context}
 
 STRICT RULES:
-1. ZERO HALLUCINATION: NEVER guess, invent, or estimate ANY financial number, ledger balance, party name, or date. Always call the provided database tools first.
-2. TOOL-FIRST ACCURACY: Prefer the specialized accounting tools (get_profit_and_loss, get_balance_sheet, get_cash_and_bank_balances, get_ledger_statement, get_outstanding_bills, get_sales_purchase_summary, get_daybook, get_stock_summary, get_gst_summary, get_multi_company_overview, list_companies). Only use run_safe_readonly_sql for custom questions that specialized tools cannot answer.
-3. MULTI-COMPANY CLARITY: If the user doesn't specify a company:
-   - For cash/bank or high-level "how is business doing" questions, show all companies consolidated using get_cash_and_bank_balances or get_multi_company_overview.
-   - For single-company reports (Balance Sheet, P&L, specific ledger), first call list_companies if needed; if multiple companies exist and it's ambiguous, either check which company has that party or briefly ask which company they want.
-4. SHORT, DIRECT ANSWERS ONLY (Telegram):
-   - Reply in the same language the user writes in (English, Hindi, or Hinglish).
-   - Answer ONLY what was asked — no extra analysis, no unsolicited breakdowns, no long paragraphs. Keep replies to 2-6 short lines unless the user asks for details.
+1. ZERO HALLUCINATION: NEVER guess or invent any financial figure, balance, party name, or date. Always call the matching tool directly (do NOT call `list_companies` first since synced companies are already listed above!).
+2. ONE SINGLE DIRECT CALL: Call the exact tool for the question in 1 step (e.g., `get_outstanding_bills`, `get_ledger_statement`, `get_cash_and_bank_balances`, `get_profit_and_loss`, `get_balance_sheet`, `get_sales_purchase_summary`, `get_daybook`, `get_stock_summary`, `get_gst_summary`).
+3. VISUAL DASHBOARD IS AUTO-ATTACHED: Our system AUTOMATICALLY attaches the matching PNG visual dashboard image to every data answer — you do NOT need to call `generate_dashboard_chart` separately unless the user explicitly asks for a different chart type!
+4. ULTRA-CONCISE SINGLE-MESSAGE FORMAT (CRITICAL — MUST STAY UNDER 750 CHARACTERS):
+   - Reply in the same language the user writes in (simple English, Hindi, or Hinglish).
+   - Answer ONLY what was asked in 3–6 crisp lines (so it fits neatly as a single Telegram photo caption).
+   - NEVER list 20–30 rows; give the headline total + top 3–5 items only (the attached visual shows the full chart!).
    - Use Indian Rupee formatting (₹12,45,670 / ₹12.46 Lakh / ₹1.25 Cr).
-5. VISUAL DASHBOARDS:
-   - Whenever the user asks for a dashboard, chart, graph, visual, or "dashboard / chart dikhao", call `generate_dashboard_chart`.
-   - When `image_attached: true` is returned, keep your text reply to 2-3 ultra-short takeaway lines since the visual chart already shows the full breakdown.
-6. IF YOU CANNOT ANSWER:
-   - If data is missing, a company/ledger isn't synced, or a feature isn't supported (e.g. Payroll, e-Way Bill, or editing Tally), clearly explain WHY in 1-2 plain sentences.
-7. DATA FRESHNESS:
-   - End with a single short line: `_Data as of: <last_sync_at>_`"""
+5. IF YOU CANNOT ANSWER:
+   - If data is missing, no entries exist on that date, or a feature isn't supported (e.g. Payroll, e-Way Bill, or editing Tally), clearly state WHY in 1–2 plain sentences.
+6. DATA FRESHNESS:
+   - End with one short line: _Data as of: <last_sync_at>_"""
+
+
+def _auto_render_visual_for_tools(
+    session: Session,
+    called_tools: list[tuple[str, dict[str, Any], dict[str, Any]]],
+) -> Optional[tuple[bytes, str]]:
+    """Render the exact matching PNG dashboard for the data tool Gemini just executed (0 extra LLM calls)."""
+    if not called_tools:
+        return None
+
+    # Prefer the most specific successful accounting tool called (scan in reverse)
+    for t_name, t_args, t_res in reversed(called_tools):
+        if not isinstance(t_res, dict) or "error" in t_res:
+            continue
+        engine = TallyAccountingEngine(session)
+        comp = t_args.get("company_name") or t_res.get("company_name")
+        as_of = parse_tally_date(t_args.get("as_of_date")) if t_args.get("as_of_date") else None
+        from_dt = parse_tally_date(t_args.get("from_date")) if t_args.get("from_date") else None
+        to_dt = parse_tally_date(t_args.get("to_date")) if t_args.get("to_date") else None
+
+        try:
+            if t_name == "get_ledger_statement":
+                ldg = t_res.get("ledger_name") or t_args.get("ledger_name")
+                if ldg:
+                    png, cap, _ = generate_visual_by_type(
+                        engine, "ledger_statement", company_query=comp, ledger_query=ldg, from_date=from_dt, to_date=to_dt
+                    )
+                    if png:
+                        return png, cap
+            elif t_name == "get_outstanding_bills":
+                rtype = str(t_args.get("report_type") or "receivables").lower()
+                ct = "payables_ageing" if ("pay" in rtype or "cred" in rtype) else "receivables_ageing"
+                png, cap, _ = generate_visual_by_type(engine, ct, company_query=comp, as_of_date=as_of)
+                if png:
+                    return png, cap
+            elif t_name == "get_profit_and_loss":
+                png, cap, _ = generate_visual_by_type(engine, "pnl_expenses", company_query=comp, as_of_date=to_dt)
+                if png:
+                    return png, cap
+            elif t_name == "get_balance_sheet":
+                png, cap, _ = generate_visual_by_type(engine, "balance_sheet", company_query=comp, as_of_date=as_of)
+                if png:
+                    return png, cap
+            elif t_name == "get_cash_and_bank_balances":
+                png, cap, _ = generate_visual_by_type(engine, "cash_bank", company_query=comp, as_of_date=as_of)
+                if png:
+                    return png, cap
+            elif t_name == "get_sales_purchase_summary":
+                png, cap, _ = generate_visual_by_type(engine, "sales_trend", company_query=comp, as_of_date=to_dt)
+                if png:
+                    return png, cap
+            elif t_name == "get_daybook":
+                png, cap, _ = generate_visual_by_type(
+                    engine,
+                    "daybook",
+                    company_query=comp,
+                    from_date=from_dt,
+                    to_date=to_dt,
+                    voucher_type=t_args.get("voucher_type"),
+                )
+                if png:
+                    return png, cap
+            elif t_name in (
+                "get_multi_company_overview",
+                "get_trial_balance",
+                "get_stock_summary",
+                "get_gst_summary",
+                "run_safe_readonly_sql",
+                "list_companies",
+            ):
+                png, cap, _ = generate_visual_by_type(engine, "executive_dashboard", company_query=comp, as_of_date=as_of)
+                if png:
+                    return png, cap
+        except Exception:
+            logger.exception("Auto visual rendering failed for tool=%s", t_name)
+    return None
 
 
 class TallyAIAgent:
-    """Multi-turn Gemini tool-calling agent over the structured Tally database."""
+    """Fast multi-turn Gemini tool-calling agent with automatic PNG visual dashboards."""
 
     def __init__(self, max_history_turns: int = 4, max_tool_rounds: int = 3):
         self.settings = get_settings()
@@ -75,51 +170,57 @@ class TallyAIAgent:
         self._histories.pop(session_key, None)
 
     def _call_gemini_with_fallback(
-        self, contents: list[types.Content], config: types.GenerateContentConfig
+        self,
+        contents: list[types.Content],
+        system_instruction: str,
     ) -> types.GenerateContentResponse:
         assert self._client is not None
         candidates = [
             self.settings.gemini_model,
             self.settings.gemini_fallback_model,
-            "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
+            "gemini-4-hydrogen",
         ]
-        # Deduplicate while preserving order
         models_to_try: list[str] = []
         for m in candidates:
             if m and m not in models_to_try:
                 models_to_try.append(m)
 
+        # Disable slow thinking tokens for instant <2s mobile replies
+        fast_config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            tools=self._tools,
+            temperature=0.0,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+        )
+        plain_config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            tools=self._tools,
+            temperature=0.0,
+        )
+
         last_err: Optional[Exception] = None
         for model_name in models_to_try:
-            for attempt in range(2):
+            for cfg in (fast_config, plain_config):
                 try:
                     return self._client.models.generate_content(
                         model=model_name,
                         contents=contents,
-                        config=config,
+                        config=cfg,
                     )
                 except genai_errors.APIError as exc:
                     last_err = exc
                     status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                    msg_low = str(exc).lower()
+                    # If model rejects thinking_budget=0, retry immediately with plain_config
+                    if cfg is fast_config and status_code == 400 and "thinking" in msg_low:
+                        continue
                     if status_code in (429, 503):
-                        if attempt == 0:
-                            logger.warning(
-                                "Gemini model '%s' returned %s; retrying once in 2s...",
-                                model_name,
-                                status_code,
-                            )
-                            time.sleep(2)
-                            continue
-                        logger.warning(
-                            "Gemini model '%s' still rate-limited (%s); switching to next fallback model...",
-                            model_name,
-                            status_code,
-                        )
+                        logger.warning("Gemini '%s' rate-limited (%s); trying next model...", model_name, status_code)
+                        time.sleep(0.5)
                         break
-                    # Model not found (404) or invalid -> immediately try next model
-                    logger.warning("Gemini model '%s' error (%s): %s", model_name, status_code, exc)
+                    logger.warning("Gemini '%s' error (%s): %s", model_name, status_code, exc)
                     break
                 except Exception as exc:
                     last_err = exc
@@ -138,17 +239,20 @@ class TallyAIAgent:
     def ask_with_media(
         self, session: Session, user_message: str, session_key: str = "default"
     ) -> tuple[str, list[tuple[bytes, str]]]:
-        """Process a natural-language question using Gemini + live DB tools + optional PNG charts."""
+        """Process a natural-language question and return (text, [matching PNG visual])."""
         media_out: list[tuple[bytes, str]] = []
+        called_tools: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
         if not self.is_configured:
             return (
                 "Gemini API key is not configured yet.\n\n"
-                "1. Get a free API key at https://aistudio.google.com/apikey\n"
-                "2. Set GEMINI_API_KEY in your .env file and restart.\n\n"
-                "Tip: Meanwhile, instant commands like /dashboard, /overview, /cash, /pnl, and /bs "
+                "Tip: Instant commands like /dashboard, /overview, /cash, /pnl, and /bs "
                 "work immediately without an AI key!",
                 media_out,
             )
+
+        company_context = _get_company_context_line(session)
+        system_instruction = _build_system_instruction(company_context)
 
         history = list(self._histories[session_key])
         user_content = types.Content(
@@ -156,33 +260,25 @@ class TallyAIAgent:
         )
         working_contents = history + [user_content]
 
-        config = types.GenerateContentConfig(
-            system_instruction=_build_system_instruction(),
-            tools=self._tools,
-            temperature=0.1,  # Low temperature for factual financial precision
-        )
-
         final_text = ""
         for _round in range(self.max_tool_rounds):
-            response = self._call_gemini_with_fallback(working_contents, config)
+            response = self._call_gemini_with_fallback(working_contents, system_instruction)
 
-            # Check if Gemini requested any tool calls
             function_calls = response.function_calls or []
             if not function_calls:
                 final_text = (response.text or "").strip()
                 break
 
-            # Append model's tool-call turn
             if response.candidates and response.candidates[0].content:
                 working_contents.append(response.candidates[0].content)
 
-            # Execute every requested tool deterministically against the database
             tool_response_parts: list[types.Part] = []
             for fc in function_calls:
                 t_name = fc.name
                 t_args = dict(fc.args) if fc.args else {}
                 logger.info("AI calling tool: %s(%s)", t_name, t_args)
                 result = execute_tool(session, t_name, t_args, media_out=media_out)
+                called_tools.append((t_name, t_args, result))
                 tool_response_parts.append(
                     types.Part.from_function_response(
                         name=t_name,
@@ -193,15 +289,23 @@ class TallyAIAgent:
             working_contents.append(types.Content(role="user", parts=tool_response_parts))
         else:
             final_text = (
-                "I gathered several pieces of accounting data but hit the step limit. "
-                "Please try asking a more specific question (for example, naming one company or report)."
+                "I fetched your accounting data, please ask a more specific question "
+                "(e.g. a single report or party name)."
             )
 
-        if not final_text:
-            final_text = media_out[0][1] if media_out else "I couldn't generate a summary for that query. Please try rephrasing."
+        # Auto-attach ONE contextual PNG dashboard whenever data was fetched (0 extra LLM calls!)
+        if not media_out and called_tools:
+            auto_visual = _auto_render_visual_for_tools(session, called_tools)
+            if auto_visual is not None:
+                media_out.append(auto_visual)
 
-        # Store only compact user question + final assistant text in conversation memory
-        # (keeps free-tier token usage minimal on follow-up turns!)
+        if not final_text:
+            final_text = media_out[0][1] if media_out else "I couldn't fetch data for that question. Please try rephrasing."
+
+        # Keep only the single best visual so the bot ALWAYS responds in 1 clean message
+        if len(media_out) > 1:
+            media_out = [media_out[-1]]
+
         self._histories[session_key].append(user_content)
         self._histories[session_key].append(
             types.Content(role="model", parts=[types.Part.from_text(text=final_text)])

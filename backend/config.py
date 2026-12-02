@@ -25,10 +25,10 @@ class Settings(BaseSettings):
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000)
 
-    # Google Gemini API (Free Tier supported)
+    # Google Gemini API (Free Tier supported — fast low-latency default)
     gemini_api_key: str = Field(default="")
-    gemini_model: str = Field(default="gemini-4-hydrogen")
-    gemini_fallback_model: str = Field(default="gemini-3.5-flash-lite")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite")
+    gemini_fallback_model: str = Field(default="gemini-3.8-flash")
 
     # Telegram Bot
     telegram_bot_token: str = Field(default="")

@@ -11,12 +11,15 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import logging
+import re
 from typing import Optional
 
 from telegram import Update
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from backend.accounting.engine import TallyAccountingEngine
@@ -29,6 +32,32 @@ from backend.visuals.charts import generate_visual_by_type
 logger = logging.getLogger("tally_telegram_bot")
 
 MAX_TG_MESSAGE_LEN = 4000
+MAX_TG_CAPTION_LEN = 1000
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert common LLM Markdown (**bold**, _italic_, `code`) into clean Telegram HTML."""
+    escaped = html.escape(text or "")
+    # Inline code first
+    escaped = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escaped)
+    # Bold: **text** or __text__
+    escaped = re.sub(r"\*\*([^\*\n]+)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"__([^_\n]+)__", r"<b>\1</b>", escaped)
+    # Italic: _text_ (word boundaries so snake_case isn't broken) and *text*
+    escaped = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"<i>\1</i>", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^\*\n]+)\*(?!\*)", r"<i>\1</i>", escaped)
+    return escaped
+
+
+def trim_for_caption(text: str, max_len: int = MAX_TG_CAPTION_LEN) -> str:
+    """Trim plain text cleanly along line breaks to fit in ONE Telegram photo caption."""
+    s = (text or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s.rfind("\n", 0, max_len - 20)
+    if cut <= 0:
+        cut = max_len - 20
+    return s[:cut].rstrip() + "\n…"
 
 
 def split_telegram_message(text: str, max_len: int = MAX_TG_MESSAGE_LEN) -> list[str]:
@@ -302,6 +331,37 @@ class TallyTelegramBot:
         self.ai_agent.clear_history(chat_id)
         await self._send(update, "Conversation memory cleared. Ask me a fresh question!")
 
+    async def _send_html_text(self, update: Update, text: str) -> None:
+        if not update.effective_message:
+            return
+        html_text = markdown_to_telegram_html(text)
+        try:
+            await update.effective_message.reply_text(html_text[:MAX_TG_MESSAGE_LEN], parse_mode=ParseMode.HTML)
+        except BadRequest:
+            await update.effective_message.reply_text(text[:MAX_TG_MESSAGE_LEN])
+
+    async def _send_single_photo(self, update: Update, png_bytes: bytes, caption: str, filename: str = "dashboard.png") -> None:
+        """Send strictly ONE Telegram message: high-res PNG dashboard + clean HTML caption."""
+        if not update.effective_message:
+            return
+        trimmed = trim_for_caption(caption, max_len=920)
+        html_caption = markdown_to_telegram_html(trimmed)
+        if len(html_caption) > 1020:
+            html_caption = markdown_to_telegram_html(trim_for_caption(caption, max_len=780))
+
+        bio = io.BytesIO(png_bytes)
+        bio.name = filename
+        try:
+            await update.effective_message.reply_photo(
+                photo=bio,
+                caption=html_caption,
+                parse_mode=ParseMode.HTML,
+            )
+        except BadRequest:
+            bio2 = io.BytesIO(png_bytes)
+            bio2.name = filename
+            await update.effective_message.reply_photo(photo=bio2, caption=trimmed)
+
     async def _send_visual_command(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE, chart_type: str
     ) -> None:
@@ -321,11 +381,9 @@ class TallyTelegramBot:
 
         png_bytes, caption, _summary = await asyncio.to_thread(_render)
         if png_bytes is None:
-            await self._send(update, caption)
+            await self._send_html_text(update, caption)
             return
-        bio = io.BytesIO(png_bytes)
-        bio.name = f"{chart_type}.png"
-        await update.effective_message.reply_photo(photo=bio, caption=caption[:1000])
+        await self._send_single_photo(update, png_bytes, caption, filename=f"{chart_type}.png")
 
     async def cmd_dashboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self._send_visual_command(update, context, "executive_dashboard")
@@ -343,7 +401,7 @@ class TallyTelegramBot:
         await self._send_visual_command(update, context, "pnl_expenses")
 
     # ------------------------------------------------------------------
-    # Free-Form Natural Language Question Handler (Gemini AI + Visuals)
+    # Free-Form Natural Language Question Handler (STRICTLY 1 Message + Visual!)
     # ------------------------------------------------------------------
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
@@ -364,25 +422,18 @@ class TallyTelegramBot:
             answer, images = await asyncio.to_thread(_run_ai)
         except Exception as exc:
             logger.exception("AI answer failed for chat_id=%s", chat_id)
-            answer = (
-                f"Sorry, I couldn't complete that AI query right now ({exc}).\n"
-                "You can still use instant commands like /dashboard, /overview, /cash, /pnl, or /bs."
+            await self._send_html_text(
+                update,
+                f"Sorry, I couldn't complete that query right now ({exc}).\n"
+                "You can still use instant commands like /dashboard, /ageing, /cashchart, or /pnlchart.",
             )
-            images = []
+            return
 
+        # Always respond with ONE single message (PNG visual dashboard + formatted HTML caption)
         if images:
-            if len(images) == 1 and len(answer) <= 1000:
-                bio = io.BytesIO(images[0][0])
-                bio.name = "dashboard.png"
-                await update.effective_message.reply_photo(photo=bio, caption=answer)
-            else:
-                for idx, (png_bytes, cap) in enumerate(images, start=1):
-                    bio = io.BytesIO(png_bytes)
-                    bio.name = f"chart_{idx}.png"
-                    await update.effective_message.reply_photo(photo=bio, caption=cap[:1000])
-                await self._send(update, answer)
+            await self._send_single_photo(update, images[0][0], answer, filename="tally_dashboard.png")
         else:
-            await self._send(update, answer)
+            await self._send_html_text(update, answer)
 
     def build_application(self) -> Application:
         token = self.settings.telegram_bot_token

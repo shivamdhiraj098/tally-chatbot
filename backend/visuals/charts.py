@@ -934,14 +934,349 @@ def render_pnl_expenses_chart(
     }
 
 
+# ----------------------------------------------------------------------
+# 6. Party / Ledger Statement Visual Card
+# ----------------------------------------------------------------------
+def render_ledger_card(
+    engine: TallyAccountingEngine,
+    company_query: Optional[str],
+    ledger_query: str,
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+) -> tuple[Optional[bytes], str, dict[str, Any]]:
+    stmt = engine.get_ledger_statement(
+        company_query=company_query,
+        ledger_query=ledger_query,
+        from_date=from_date,
+        to_date=to_date,
+        limit=12,
+    )
+    if "error" in stmt:
+        return None, stmt["error"], stmt
+
+    comp_name = stmt["company_name"]
+    ldg_name = stmt["ledger_name"]
+    sync_ts = stmt.get("last_sync_at") or "N/A"
+    closing_signed = float(stmt.get("closing_balance_signed", 0))
+    closing_color = C_AMBER if closing_signed < 0 else (C_GREEN if closing_signed > 0 else C_SLATE)
+
+    meta_parts = [comp_name]
+    if stmt.get("group"):
+        meta_parts.append(_trunc(stmt["group"], 35))
+    if stmt.get("gstin"):
+        meta_parts.append(f"GSTIN: {stmt['gstin']}")
+
+    fig = plt.figure(figsize=(12.2, 7.8), facecolor=BG_CANVAS)
+    _draw_header(
+        fig,
+        f"Ledger: {_trunc(ldg_name, 46)}",
+        "  •  ".join(meta_parts),
+        right_badge=stmt["period"],
+    )
+    _draw_kpi_cards(
+        fig,
+        [
+            ("OPENING BALANCE", stmt["opening_balance"], "Period Start", C_SLATE),
+            ("TOTAL DEBIT", _short_inr(stmt["period_debit"]), "Dr Entries", C_BLUE),
+            ("TOTAL CREDIT", _short_inr(stmt["period_credit"]), "Cr Entries", C_TEAL),
+            ("CLOSING BALANCE", stmt["closing_balance"], f"{stmt['total_transactions']} Entries", closing_color),
+        ],
+    )
+
+    ax = fig.add_axes([0.03, 0.07, 0.94, 0.63])
+    ax.set_facecolor(BG_CARD)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    txns = stmt.get("transactions", [])[-11:]
+    ax.text(
+        0.01,
+        0.96,
+        f"Recent Transactions (showing {len(txns)} of {stmt['total_transactions']})",
+        fontsize=11.5,
+        fontweight="bold",
+        color=TEXT_PRIMARY,
+        va="top",
+    )
+
+    if not txns:
+        ax.text(0.5, 0.48, "No transactions recorded in this period.", ha="center", va="center", fontsize=11, color=TEXT_MUTED)
+    else:
+        # Column X positions & alignments
+        cols = [
+            ("Date", 0.015, "left"),
+            ("Voucher Type", 0.145, "left"),
+            ("Vch No.", 0.305, "left"),
+            ("Narration / Ref", 0.435, "left"),
+            ("Debit", 0.72, "right"),
+            ("Credit", 0.84, "right"),
+            ("Balance", 0.985, "right"),
+        ]
+        # Header bar
+        ax.add_patch(
+            patches.FancyBboxPatch(
+                (0.005, 0.825),
+                0.99,
+                0.085,
+                boxstyle="round,pad=0.0,rounding_size=0.012",
+                facecolor="#1E293B",
+                edgecolor="none",
+            )
+        )
+        for col_label, cx, ha in cols:
+            ax.text(cx, 0.868, col_label, color="#FFFFFF", fontsize=9.2, fontweight="bold", ha=ha, va="center")
+
+        row_h = min(0.072, 0.78 / max(len(txns), 1))
+        for idx, t in enumerate(txns):
+            y_top = 0.815 - (idx + 1) * row_h
+            bg = "#F8FAFC" if idx % 2 == 1 else "#FFFFFF"
+            ax.add_patch(
+                patches.Rectangle(
+                    (0.005, y_top),
+                    0.99,
+                    row_h,
+                    facecolor=bg,
+                    edgecolor="#E2E8F0",
+                    linewidth=0.5,
+                )
+            )
+            yc = y_top + row_h / 2
+            dr_txt = _short_inr(t["debit"]) if float(t["debit"]) > 0 else "—"
+            cr_txt = _short_inr(t["credit"]) if float(t["credit"]) > 0 else "—"
+            narr = _trunc(t.get("narration") or t.get("party_or_ref") or "—", 28)
+            row_vals = [
+                (t["date"], 0.015, "left", TEXT_PRIMARY, "normal"),
+                (_trunc(t["voucher_type"], 16), 0.145, "left", TEXT_SECONDARY, "normal"),
+                (_trunc(t.get("voucher_number") or "—", 13), 0.305, "left", TEXT_SECONDARY, "normal"),
+                (narr, 0.435, "left", TEXT_MUTED, "normal"),
+                (dr_txt, 0.72, "right", C_BLUE if dr_txt != "—" else TEXT_MUTED, "bold" if dr_txt != "—" else "normal"),
+                (cr_txt, 0.84, "right", C_GREEN if cr_txt != "—" else TEXT_MUTED, "bold" if cr_txt != "—" else "normal"),
+                (t["running_balance"], 0.985, "right", TEXT_PRIMARY, "bold"),
+            ]
+            for txt, cx, ha, col, weight in row_vals:
+                ax.text(cx, yc, txt, color=col, fontsize=8.5, fontweight=weight, ha=ha, va="center")
+
+    _draw_footer(fig, f"Data synced as of: {sync_ts}")
+    png = _fig_to_png(fig)
+    caption = (
+        f"{ldg_name} ({comp_name})\n"
+        f"Opening: {stmt['opening_balance']} | Closing: {stmt['closing_balance']}\n"
+        f"Dr: {stmt['period_debit_formatted']} | Cr: {stmt['period_credit_formatted']} ({stmt['total_transactions']} entries)"
+    )
+    return png, caption, {
+        "chart": "ledger_statement",
+        "company_name": comp_name,
+        "ledger_name": ldg_name,
+        "closing_balance": stmt["closing_balance"],
+        "last_sync_at": sync_ts,
+    }
+
+
+# ----------------------------------------------------------------------
+# 7. Balance Sheet Visual Chart
+# ----------------------------------------------------------------------
+def render_balance_sheet_chart(
+    engine: TallyAccountingEngine,
+    company_query: Optional[str] = None,
+    as_of_date: Optional[date] = None,
+) -> tuple[Optional[bytes], str, dict[str, Any]]:
+    comp_name, _cnt, err = _resolve_target_company(engine, company_query)
+    if err:
+        return None, err, {"error": err}
+    if comp_name is None:
+        comp_name = engine.list_companies()["companies"][0]["name"]
+
+    as_of = as_of_date or date.today()
+    bs = engine.get_balance_sheet(comp_name, as_of_date=as_of)
+    if "error" in bs:
+        return None, bs["error"], bs
+
+    sync_ts = bs.get("last_sync_at") or "N/A"
+    fy = bs.get("financial_year", "")
+    tot_a = float(bs["assets"]["total"])
+    tot_l = float(bs["liabilities_and_equity"]["total"])
+    bc = bs["balance_check"]
+
+    fig = plt.figure(figsize=(12.2, 7.6), facecolor=BG_CANVAS)
+    _draw_header(
+        fig,
+        f"Balance Sheet — {_trunc(comp_name, 40)}",
+        f"As of {bs['as_of_date']}  •  {fy}",
+        right_badge="Tallied ✓" if bc["is_tallied"] else f"Diff: {_short_inr(bc['difference'])}",
+    )
+    _draw_kpi_cards(
+        fig,
+        [
+            ("TOTAL ASSETS", _short_inr(tot_a), bs["assets"]["total_short"], C_BLUE),
+            ("LIABILITIES & EQUITY", _short_inr(tot_l), bs["liabilities_and_equity"]["total_short"], C_VIOLET),
+            ("BALANCE CHECK", "Tallied" if bc["is_tallied"] else _short_inr(bc["difference"]), "Assets vs Liabilities", C_GREEN if bc["is_tallied"] else C_AMBER),
+        ],
+    )
+
+    # Left: Assets sections
+    ax1 = fig.add_axes([0.19, 0.11, 0.29, 0.56])
+    a_secs = bs["assets"]["sections"][:8]
+    if a_secs:
+        _style_chart_ax(ax1, "Assets Breakdown")
+        ax1.grid(axis="x", linestyle="--", linewidth=0.6, color=GRID_COLOR, alpha=0.8)
+        ax1.grid(axis="y", visible=False)
+        labels = [_trunc(s["head"], 20) for s in reversed(a_secs)]
+        vals = [float(s["amount"]) for s in reversed(a_secs)]
+        cols = [C_BLUE if v >= 0 else C_RED for v in vals]
+        bars = ax1.barh(labels, vals, color=cols, height=0.56, zorder=3)
+        min_v, max_v = min(vals + [0.0]), max(vals + [1.0])
+        span = max(max_v - min_v, 1.0)
+        ax1.set_xlim(min_v - span * 0.2 if min_v < 0 else 0, max_v + span * 0.34)
+        ax1.xaxis.set_major_locator(plt.MaxNLocator(3))
+        ax1.xaxis.set_major_formatter(lambda v, _: _short_inr(v))
+        for bar, v in zip(bars, vals):
+            ax1.text(v + span * 0.025 if v >= 0 else v - span * 0.025, bar.get_y() + bar.get_height() / 2, _short_inr(v), va="center", ha="left" if v >= 0 else "right", fontsize=8.4, fontweight="bold")
+    else:
+        _empty_panel(ax1, "Assets Breakdown", "No asset balances")
+
+    # Right: Liabilities & Equity sections
+    ax2 = fig.add_axes([0.67, 0.11, 0.30, 0.56])
+    l_secs = bs["liabilities_and_equity"]["sections"][:8]
+    if l_secs:
+        _style_chart_ax(ax2, "Liabilities & Equity Breakdown")
+        ax2.grid(axis="x", linestyle="--", linewidth=0.6, color=GRID_COLOR, alpha=0.8)
+        ax2.grid(axis="y", visible=False)
+        labels = [_trunc(s["head"], 20) for s in reversed(l_secs)]
+        vals = [float(s["amount"]) for s in reversed(l_secs)]
+        cols = [C_VIOLET if v >= 0 else C_RED for v in vals]
+        bars = ax2.barh(labels, vals, color=cols, height=0.56, zorder=3)
+        min_v, max_v = min(vals + [0.0]), max(vals + [1.0])
+        span = max(max_v - min_v, 1.0)
+        ax2.set_xlim(min_v - span * 0.42 if min_v < 0 else 0, max_v + span * 0.34)
+        ax2.xaxis.set_major_locator(plt.MaxNLocator(3))
+        ax2.xaxis.set_major_formatter(lambda v, _: _short_inr(v))
+        for bar, v in zip(bars, vals):
+            ax2.text(v + span * 0.025 if v >= 0 else v - span * 0.025, bar.get_y() + bar.get_height() / 2, _short_inr(v), va="center", ha="left" if v >= 0 else "right", fontsize=8.4, fontweight="bold")
+    else:
+        _empty_panel(ax2, "Liabilities & Equity Breakdown", "No liability balances")
+
+    _draw_footer(fig, f"Data synced as of: {sync_ts}")
+    png = _fig_to_png(fig)
+    caption = (
+        f"Balance Sheet — {comp_name} (as of {bs['as_of_date']})\n"
+        f"Assets: {bs['assets']['total_short']} | Liabilities & Equity: {bs['liabilities_and_equity']['total_short']}"
+    )
+    return png, caption, {
+        "chart": "balance_sheet",
+        "company_name": comp_name,
+        "total_assets": bs["assets"]["total_short"],
+        "total_liabilities": bs["liabilities_and_equity"]["total_short"],
+        "last_sync_at": sync_ts,
+    }
+
+
+# ----------------------------------------------------------------------
+# 8. Daybook Activity Visual Card
+# ----------------------------------------------------------------------
+def render_daybook_chart(
+    engine: TallyAccountingEngine,
+    company_query: Optional[str] = None,
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+    voucher_type: Optional[str] = None,
+) -> tuple[Optional[bytes], str, dict[str, Any]]:
+    comp_name, _cnt, err = _resolve_target_company(engine, company_query)
+    if err:
+        return None, err, {"error": err}
+    if comp_name is None:
+        comp_name = engine.list_companies()["companies"][0]["name"]
+
+    db = engine.get_daybook(comp_name, from_date=from_date, to_date=to_date, voucher_type=voucher_type, limit=12)
+    if "error" in db:
+        return None, db["error"], db
+
+    sync_ts = db.get("last_sync_at") or "N/A"
+    vchs = db.get("vouchers", [])
+    by_type = db.get("summary_by_type", {})
+
+    fig = plt.figure(figsize=(12.2, 7.6), facecolor=BG_CANVAS)
+    _draw_header(
+        fig,
+        f"Daybook — {_trunc(comp_name, 42)}",
+        f"Period: {db['period']}" + (f"  •  Type: {voucher_type}" if voucher_type else ""),
+        right_badge=f"{db['total_vouchers']} Vouchers",
+    )
+
+    # Left: Count by Voucher Type
+    ax1 = fig.add_axes([0.07, 0.11, 0.32, 0.72])
+    if by_type:
+        _style_chart_ax(ax1, "Vouchers by Type", "Count per voucher type")
+        t_names = [_trunc(k, 16) for k in by_type.keys()]
+        t_counts = [int(v["count"]) for v in by_type.values()]
+        bars = ax1.barh(t_names, t_counts, color=C_BLUE, height=0.45, zorder=3)
+        ax1.grid(axis="x", linestyle="--", linewidth=0.6, color=GRID_COLOR, alpha=0.8)
+        ax1.grid(axis="y", visible=False)
+        ax1.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
+        if len(t_names) < 3:
+            ax1.set_ylim(-0.6, 2.6)
+        max_c = max(t_counts) if t_counts else 1
+        ax1.set_xlim(0, max_c * 1.28)
+        for bar, c in zip(bars, t_counts):
+            ax1.text(c + max_c * 0.03, bar.get_y() + bar.get_height() / 2, str(c), va="center", ha="left", fontsize=9, fontweight="bold")
+    else:
+        _empty_panel(ax1, "Vouchers by Type", "No entries on this date")
+
+    # Right: Recent Voucher Table
+    ax2 = fig.add_axes([0.43, 0.08, 0.54, 0.76])
+    ax2.set_facecolor(BG_CARD)
+    ax2.set_xlim(0, 1)
+    ax2.set_ylim(0, 1)
+    ax2.axis("off")
+    ax2.text(0.01, 0.98, f"Latest Entries ({len(vchs[:10])} shown)", fontsize=11.5, fontweight="bold", color=TEXT_PRIMARY, va="top")
+
+    if not vchs:
+        ax2.text(0.5, 0.5, "No vouchers recorded for this date.", ha="center", va="center", fontsize=10.5, color=TEXT_MUTED)
+    else:
+        shown = vchs[:10]
+        ax2.add_patch(patches.FancyBboxPatch((0.0, 0.85), 1.0, 0.08, boxstyle="round,pad=0.0,rounding_size=0.015", facecolor="#1E293B", edgecolor="none"))
+        for lbl, cx, ha in [("Date", 0.02, "left"), ("Type", 0.21, "left"), ("Party / Ledger", 0.42, "left"), ("Amount", 0.98, "right")]:
+            ax2.text(cx, 0.89, lbl, color="#FFFFFF", fontsize=9, fontweight="bold", ha=ha, va="center")
+        rh = min(0.08, 0.81 / max(len(shown), 1))
+        for idx, v in enumerate(shown):
+            yt = 0.84 - (idx + 1) * rh
+            ax2.add_patch(patches.Rectangle((0.0, yt), 1.0, rh, facecolor="#F8FAFC" if idx % 2 else "#FFFFFF", edgecolor="#E2E8F0", linewidth=0.5))
+            yc = yt + rh / 2
+            ax2.text(0.02, yc, v["date"], fontsize=8.3, color=TEXT_SECONDARY, ha="left", va="center")
+            ax2.text(0.21, yc, _trunc(v["voucher_type"], 13), fontsize=8.3, color=C_BLUE, fontweight="bold", ha="left", va="center")
+            ax2.text(0.42, yc, _trunc(v.get("party") or v.get("narration") or "—", 24), fontsize=8.3, color=TEXT_PRIMARY, ha="left", va="center")
+            ax2.text(0.98, yc, _short_inr(v["amount"]), fontsize=8.5, color=TEXT_PRIMARY, fontweight="bold", ha="right", va="center")
+
+    _draw_footer(fig, f"Data synced as of: {sync_ts}")
+    png = _fig_to_png(fig)
+    caption = f"Daybook — {comp_name} ({db['period']})\nTotal Entries: {db['total_vouchers']}"
+    return png, caption, {
+        "chart": "daybook",
+        "company_name": comp_name,
+        "period": db["period"],
+        "total_vouchers": db["total_vouchers"],
+        "last_sync_at": sync_ts,
+    }
+
+
 def generate_visual_by_type(
     engine: TallyAccountingEngine,
     chart_type: str,
     company_query: Optional[str] = None,
     as_of_date: Optional[date] = None,
+    ledger_query: Optional[str] = None,
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+    voucher_type: Optional[str] = None,
 ) -> tuple[Optional[bytes], str, dict[str, Any]]:
     """Unified dispatcher for both Telegram commands and Gemini AI tool calls."""
     ct = (chart_type or "executive_dashboard").strip().lower()
+    if ct in ("ledger", "ledger_statement") and ledger_query:
+        return render_ledger_card(engine, company_query=company_query, ledger_query=ledger_query, from_date=from_date, to_date=to_date)
+    if ct in ("balance_sheet", "bs"):
+        return render_balance_sheet_chart(engine, company_query=company_query, as_of_date=as_of_date)
+    if ct in ("daybook", "today"):
+        return render_daybook_chart(engine, company_query=company_query, from_date=from_date, to_date=to_date, voucher_type=voucher_type)
     if ct in ("executive_dashboard", "dashboard", "overview"):
         return render_executive_dashboard(engine, company_query=company_query, as_of_date=as_of_date)
     if ct in ("sales_trend", "sales", "purchases", "sales_purchases"):
