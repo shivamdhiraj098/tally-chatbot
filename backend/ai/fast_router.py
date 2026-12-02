@@ -9,6 +9,7 @@ Complex analytical / comparison questions automatically pass through to Gemini A
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import date, timedelta
 from typing import Optional
@@ -18,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.accounting.engine import TallyAccountingEngine
+from backend.db.engine import get_database_diagnostics
 from backend.db.schema import Company, Ledger
 from backend.visuals.charts import generate_visual_by_type
 from shared.formatting import format_inr_short
@@ -132,6 +134,13 @@ def try_fast_route(
     engine = TallyAccountingEngine(session)
     comp_info = engine.list_companies()
     if comp_info["company_count"] == 0:
+        db_diag = get_database_diagnostics()
+        if os.getenv("RENDER") and not db_diag["persistent"]:
+            return (
+                "**Database Configuration Error:** Render is currently running on temporary SQLite instead of your Supabase database, so data resets on every restart.\n\n"
+                "Fix: Add your Supabase Session Pooler URI as `DATABASE_URL` in Render → Environment and save.",
+                [],
+            )
         return (
             "No Tally companies are synced in the database yet. "
             "Please make sure TallyPrime and your office sync agent are running.",

@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from backend.accounting.engine import TallyAccountingEngine
 from backend.ai.agent import TallyAIAgent
 from backend.config import get_settings
-from backend.db.engine import get_db_session, init_db
+from backend.db.engine import get_database_diagnostics, get_db_session, init_db
 from backend.db.repository import TallyRepository
 from shared.models import (
     AgentHeartbeatRequest,
@@ -100,7 +100,15 @@ def _compute_webhook_secret(sync_api_key: str) -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    logger.info("Database initialized successfully.")
+    db_diag = get_database_diagnostics()
+    if os.getenv("RENDER") and not db_diag["persistent"]:
+        logger.critical(
+            "CRITICAL: Running on Render with EPHEMERAL SQLite! "
+            "All synced Tally data WILL BE WIPED on every deploy/restart. "
+            "Set DATABASE_URL to your Supabase PostgreSQL Session Pooler URI in Render Environment!"
+        )
+    else:
+        logger.info("Database initialized successfully (%s @ %s).", db_diag["backend"], db_diag["host"])
 
     bot_app = None
     telegram_mode = "disabled"
@@ -182,8 +190,12 @@ def create_app() -> FastAPI:
         with get_db_session() as session:
             engine = TallyAccountingEngine(session)
             info = engine.list_companies()
+        db_diag = get_database_diagnostics()
         return {
             "status": "ok",
+            "database_backend": db_diag["backend"],
+            "database_persistent": db_diag["persistent"],
+            "database_host": db_diag["host"],
             "telegram_mode": getattr(app.state, "telegram_mode", "disabled"),
             "companies_synced": info["company_count"],
             "agents": info["sync_agents"],

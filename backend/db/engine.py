@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from typing import Generator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
@@ -13,12 +14,40 @@ from backend.db.schema import Base
 
 
 def _normalize_db_url(url: str) -> str:
-    """Ensure Railway/Render/Supabase postgres:// URLs use psycopg v3 driver automatically."""
+    """Normalize Railway/Render/Supabase postgres URLs for psycopg v3 safely."""
+    url = (url or "").strip()
     if url.startswith("postgres://"):
-        return "postgresql+psycopg://" + url[len("postgres://"):]
-    if url.startswith("postgresql://") and "+psycopg" not in url:
-        return "postgresql+psycopg://" + url[len("postgresql://"):]
+        url = "postgresql+psycopg://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://") and "+psycopg" not in url:
+        url = "postgresql+psycopg://" + url[len("postgresql://"):]
+
+    # Strip unsupported Prisma-only query params (e.g. ?pgbouncer=true) from Supabase copy-paste URIs
+    if url.startswith("postgresql") and "?" in url:
+        parts = urlsplit(url)
+        filtered = [
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower() not in ("pgbouncer", "connection_limit")
+        ]
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment))
     return url
+
+
+def get_database_diagnostics() -> dict[str, str | bool]:
+    """Return safe, redacted DB backend info (never exposes credentials)."""
+    raw = _normalize_db_url(get_settings().database_url)
+    if raw.startswith("postgresql"):
+        parts = urlsplit(raw)
+        return {
+            "backend": "postgresql",
+            "persistent": True,
+            "host": parts.hostname or "postgres",
+        }
+    return {
+        "backend": "sqlite",
+        "persistent": False,
+        "host": "local-ephemeral-disk",
+    }
 
 
 def build_engine(database_url: str | None = None) -> Engine:

@@ -67,8 +67,8 @@ def test_postgres_url_normalization_for_neon_and_render():
         "postgresql+psycopg://u:p@host/db?sslmode=require"
     )
     assert _normalize_db_url(
-        "postgresql://postgres.abcd:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres"
-    ).startswith("postgresql+psycopg://postgres.abcd:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres")
+        "postgresql://postgres.abcd:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?pgbouncer=true&sslmode=require"
+    ) == "postgresql+psycopg://postgres.abcd:pass@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
     assert _normalize_db_url("sqlite:///./local.db") == "sqlite:///./local.db"
 
 

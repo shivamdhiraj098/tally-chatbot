@@ -25,7 +25,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 from backend.accounting.engine import TallyAccountingEngine
 from backend.ai.agent import TallyAIAgent
 from backend.config import get_settings
-from backend.db.engine import get_db_session, init_db
+from backend.db.engine import get_database_diagnostics, get_db_session, init_db
 from backend.db.repository import TallyRepository
 from backend.visuals.charts import generate_visual_by_type
 
@@ -183,134 +183,41 @@ class TallyTelegramBot:
             return
         with get_db_session() as session:
             data = TallyAccountingEngine(session).list_companies()
+        db_diag = get_database_diagnostics()
+        db_line = (
+            f"• **Database:** PostgreSQL ({db_diag['host']}) — Persistent ✅"
+            if db_diag["persistent"]
+            else "• **Database:** SQLite (TEMPORARY ⚠️ — set DATABASE_URL to Supabase in Render!)"
+        )
 
-        lines = ["Tally Sync System Status:\n"]
+        lines = ["**Tally Sync System Status:**\n", db_line]
         agents = data.get("sync_agents", [])
         if not agents:
-            lines.append("• Office Sync Agent: No heartbeat recorded yet.")
+            lines.append("• **Office Sync Agent:** No heartbeat recorded yet.")
         else:
             for a in agents:
                 state_str = "ONLINE (Live Sync Active)" if a["tally_online"] else "OFFLINE (Serving Last Saved Snapshot)"
                 lines.append(
-                    f"• Agent '{a['agent_id']}' ({a['hostname']})\n"
+                    f"• **Agent `{a['agent_id']}`** ({a['hostname']})\n"
                     f"  TallyPrime: {state_str}\n"
-                    f"  Agent last seen: {a['last_seen_at']}\n"
-                    f"  Tally last online: {a['last_tally_online_at'] or 'Never'}"
+                    f"  Last heartbeat: {a['last_seen_at']}"
                 )
         lines.append("")
         for c in data["companies"]:
-            lines.append(f"• {c['name']} — synced {c['last_sync_at']} ({c['voucher_count']} vouchers)")
-        await self._send(update, "\n".join(lines))
+            lines.append(f"• **{c['name']}** — {c['voucher_count']} vouchers (synced {c['last_sync_at']})")
+        await self._send_html_text(update, "\n".join(lines))
 
-    async def cmd_overview(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await self._guard(update):
-            return
-        with get_db_session() as session:
-            ov = TallyAccountingEngine(session).get_multi_company_overview()
-        if "error" in ov:
-            await self._send(update, ov["error"])
-            return
-
-        tot = ov["consolidated_totals"]
-        lines = [
-            f"Multi-Company Executive Overview ({ov['financial_year']} as of {ov['as_of_date']})\n",
-            "CONSOLIDATED TOTALS:",
-            f"• Total FY Sales: {tot['total_fy_sales']}",
-            f"• Total FY Net Profit: {tot['total_fy_net_profit']}",
-            f"• Total Cash & Bank: {tot['total_cash_and_bank']}",
-            f"• Total Receivables: {tot['total_receivables']}",
-            f"• Total Payables: {tot['total_payables']}\n",
-            "BY COMPANY:",
-        ]
-        for c in ov["companies"]:
-            lines.append(
-                f"\n{c['company_name']}\n"
-                f"  Sales: {c['fy_sales']} | Net Profit: {c['fy_net_profit']}\n"
-                f"  Cash/Bank: {c['cash_and_bank']} | Recv: {c['receivables']} | Pay: {c['payables']}\n"
-                f"  Synced: {c['last_sync_at']}"
-            )
-        await self._send(update, "\n".join(lines))
+    async def cmd_overview(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._send_visual_command(update, context, "executive_dashboard")
 
     async def cmd_cash(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await self._guard(update):
-            return
-        query = " ".join(context.args).strip() if context.args else None
-        with get_db_session() as session:
-            res = TallyAccountingEngine(session).get_cash_and_bank_balances(query)
-        if "error" in res:
-            await self._send(update, res["error"])
-            return
-
-        cons = res["consolidated"]
-        lines = [
-            f"Cash & Bank Balances (as of {res['as_of_date']})\n",
-            f"Total Cash: {cons['total_cash_formatted']}",
-            f"Total Bank: {cons['total_bank_formatted']}",
-            f"Total Bank OD/OCC: {cons['total_od_formatted']}",
-            f"Net Liquid Funds: {cons['net_liquid_formatted']} ({cons['net_liquid_short']})\n",
-        ]
-        for c in res["companies"]:
-            lines.append(f"--- {c['company_name']} ---")
-            for acc in c["cash_accounts"] + c["bank_accounts"] + c["od_accounts"]:
-                lines.append(f"• {acc['ledger_name']}: {acc['formatted']} ({acc['dr_cr']})")
-            lines.append(f"  Synced: {c['last_sync_at']}\n")
-        await self._send(update, "\n".join(lines))
+        await self._send_visual_command(update, context, "cash_bank")
 
     async def cmd_pnl(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await self._guard(update):
-            return
-        query = " ".join(context.args).strip() if context.args else None
-        with get_db_session() as session:
-            res = TallyAccountingEngine(session).get_profit_and_loss(query)
-        if "error" in res:
-            await self._send(update, res["error"] + "\nUsage: /pnl <company name>")
-            return
-
-        tr = res["trading_account"]
-        pl = res["profit_and_loss"]
-        msg = (
-            f"Profit & Loss — {res['company_name']}\n"
-            f"Period: {res['period']} ({res['financial_year']})\n\n"
-            f"Trading Account:\n"
-            f"• Sales: {tr['sales_formatted']}\n"
-            f"• Opening Stock: {tr['opening_stock_formatted']}\n"
-            f"• Purchases: {tr['purchases_formatted']}\n"
-            f"• Direct Expenses: {tr['direct_expenses_formatted']}\n"
-            f"• Closing Stock: {tr['closing_stock_formatted']}\n"
-            f"• Gross Profit: {tr['gross_profit_formatted']} ({tr['gross_margin_pct']}%)\n\n"
-            f"Profit & Loss:\n"
-            f"• Indirect Incomes: {pl['indirect_incomes_formatted']}\n"
-            f"• Indirect Expenses: {pl['indirect_expenses_formatted']}\n"
-            f"• {pl['status']}: {pl['net_profit_formatted']} ({pl['net_profit_short']}, {pl['net_margin_pct']}%)\n\n"
-            f"Data synced: {res['last_sync_at']}"
-        )
-        await self._send(update, msg)
+        await self._send_visual_command(update, context, "pnl_expenses")
 
     async def cmd_bs(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await self._guard(update):
-            return
-        query = " ".join(context.args).strip() if context.args else None
-        with get_db_session() as session:
-            res = TallyAccountingEngine(session).get_balance_sheet(query)
-        if "error" in res:
-            await self._send(update, res["error"] + "\nUsage: /bs <company name>")
-            return
-
-        lines = [
-            f"Balance Sheet — {res['company_name']}",
-            f"As of: {res['as_of_date']} ({res['financial_year']})\n",
-            f"LIABILITIES & EQUITY ({res['liabilities_and_equity']['total_formatted']}):",
-        ]
-        for sec in res["liabilities_and_equity"]["sections"]:
-            lines.append(f"• {sec['head']}: {sec['formatted']}")
-        lines.append(f"\nASSETS ({res['assets']['total_formatted']}):")
-        for sec in res["assets"]["sections"]:
-            lines.append(f"• {sec['head']}: {sec['formatted']}")
-
-        bc = res["balance_check"]
-        tally_ok = "Tallied (₹0.00 diff)" if bc["is_tallied"] else f"Diff: ₹{bc['difference']}"
-        lines.append(f"\nCheck: {tally_ok}\nData synced: {res['last_sync_at']}")
-        await self._send(update, "\n".join(lines))
+        await self._send_visual_command(update, context, "balance_sheet")
 
     async def cmd_adduser(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update):
@@ -336,9 +243,16 @@ class TallyTelegramBot:
             return
         html_text = markdown_to_telegram_html(text)
         try:
-            await update.effective_message.reply_text(html_text[:MAX_TG_MESSAGE_LEN], parse_mode=ParseMode.HTML)
+            await update.effective_message.reply_text(
+                html_text[:MAX_TG_MESSAGE_LEN],
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
         except BadRequest:
-            await update.effective_message.reply_text(text[:MAX_TG_MESSAGE_LEN])
+            await update.effective_message.reply_text(
+                text[:MAX_TG_MESSAGE_LEN],
+                disable_web_page_preview=True,
+            )
 
     async def _send_single_photo(self, update: Update, png_bytes: bytes, caption: str, filename: str = "dashboard.png") -> None:
         """Send strictly ONE Telegram message: high-res PNG dashboard + clean HTML caption."""
@@ -422,11 +336,18 @@ class TallyTelegramBot:
             answer, images = await asyncio.to_thread(_run_ai)
         except Exception as exc:
             logger.exception("AI answer failed for chat_id=%s", chat_id)
-            await self._send_html_text(
-                update,
-                f"Sorry, I couldn't complete that query right now ({exc}).\n"
-                "You can still use instant commands like /dashboard, /ageing, /cashchart, or /pnlchart.",
-            )
+            err_s = str(exc)
+            if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s or "quota" in err_s.lower():
+                friendly = (
+                    "**Complex AI quota limit reached for today** (Google Gemini free-tier daily limit).\n"
+                    "Standard queries still work instantly with visuals: ask for any party ledger, debtors, creditors, cash, P&L, balance sheet, sales, GST, stock, or daybook!"
+                )
+            else:
+                friendly = (
+                    "Could not answer that custom query right now. "
+                    "Try asking directly for a ledger, debtors, cash, P&L, balance sheet, or /dashboard."
+                )
+            await self._send_html_text(update, friendly)
             return
 
         # Always respond with ONE single message (PNG visual dashboard + formatted HTML caption)

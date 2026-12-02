@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,13 +28,26 @@ class Settings(BaseSettings):
     # Google Gemini API (Free Tier supported — fast low-latency default)
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default="gemini-3.5-flash-lite")
-    gemini_fallback_model: str = Field(default="gemini-3.8-flash")
+    gemini_fallback_model: str = Field(default="gemini-3.6-flash")
 
     # Telegram Bot
     telegram_bot_token: str = Field(default="")
     allowed_telegram_ids: str = Field(default="")
     run_bot_with_api: bool = Field(default=False)
     webhook_base_url: Optional[str] = Field(default=None)
+
+    @field_validator("database_url", "sync_api_key", "gemini_api_key", "telegram_bot_token", mode="before")
+    @classmethod
+    def _strip_secret_whitespace(cls, v):
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned
+        return v
+
+    @field_validator("database_url", mode="after")
+    @classmethod
+    def _fallback_if_empty_db_url(cls, v: str) -> str:
+        return v if v else "sqlite:///./tally_local.db"
 
     # Financial Year & Locale
     fy_start_month: int = Field(default=4)
