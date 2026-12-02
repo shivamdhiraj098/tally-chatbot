@@ -76,16 +76,22 @@ class TallyAIAgent:
         self, contents: list[types.Content], config: types.GenerateContentConfig
     ) -> types.GenerateContentResponse:
         assert self._client is not None
-        models_to_try = [self.settings.gemini_model]
-        if (
-            self.settings.gemini_fallback_model
-            and self.settings.gemini_fallback_model != self.settings.gemini_model
-        ):
-            models_to_try.append(self.settings.gemini_fallback_model)
+        candidates = [
+            self.settings.gemini_model,
+            self.settings.gemini_fallback_model,
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-2.5-flash",
+        ]
+        # Deduplicate while preserving order
+        models_to_try: list[str] = []
+        for m in candidates:
+            if m and m not in models_to_try:
+                models_to_try.append(m)
 
         last_err: Optional[Exception] = None
         for model_name in models_to_try:
-            for attempt in range(3):
+            for attempt in range(2):
                 try:
                     return self._client.models.generate_content(
                         model=model_name,
@@ -96,17 +102,21 @@ class TallyAIAgent:
                     last_err = exc
                     status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
                     if status_code in (429, 503):
-                        wait_s = 2 ** attempt
+                        if attempt == 0:
+                            logger.warning(
+                                "Gemini model '%s' returned %s; retrying once in 2s...",
+                                model_name,
+                                status_code,
+                            )
+                            time.sleep(2)
+                            continue
                         logger.warning(
-                            "Gemini model '%s' returned %s (attempt %d/3). Retrying in %ds...",
+                            "Gemini model '%s' still rate-limited (%s); switching to next fallback model...",
                             model_name,
                             status_code,
-                            attempt + 1,
-                            wait_s,
                         )
-                        time.sleep(wait_s)
-                        continue
-                    # Model not found or bad request -> try fallback model
+                        break
+                    # Model not found (404) or invalid -> immediately try next model
                     logger.warning("Gemini model '%s' error (%s): %s", model_name, status_code, exc)
                     break
                 except Exception as exc:
