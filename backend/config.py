@@ -27,7 +27,7 @@ class Settings(BaseSettings):
 
     # Google Gemini API (Free Tier supported)
     gemini_api_key: str = Field(default="")
-    gemini_model: str = Field(default="gemini-2.5-flash")
+    gemini_model: str = Field(default="gemini-4-hydrogen")
     gemini_fallback_model: str = Field(default="gemini-3.5-flash-lite")
 
     # Telegram Bot
