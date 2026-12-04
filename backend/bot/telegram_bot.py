@@ -24,15 +24,18 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from backend.accounting.engine import TallyAccountingEngine
 from backend.ai.agent import TallyAIAgent
+from backend.ai.fast_router import try_fast_route
 from backend.config import get_settings
 from backend.db.engine import get_database_diagnostics, get_db_session, init_db
 from backend.db.repository import TallyRepository
 from backend.visuals.charts import generate_visual_by_type
+from backend.visuals.pdf_reports import generate_pdf_by_type
 
 logger = logging.getLogger("tally_telegram_bot")
 
 MAX_TG_MESSAGE_LEN = 4000
 MAX_TG_CAPTION_LEN = 1000
+PDF_MAGIC = b"%PDF-"
 
 
 def markdown_to_telegram_html(text: str) -> str:
@@ -146,6 +149,13 @@ class TallyTelegramBot:
             "/ageing [company] — Overdue Receivables ageing & top debtors\n"
             "/cashchart [company] — Cash, Bank & OD accounts visual\n"
             "/pnlchart [company] — Profit & Loss & top expenses chart\n\n"
+            "Complete Printable PDF Reports (No Row Limits):\n"
+            "/pdf debtors — All debtors & overdue bills PDF\n"
+            "/pdf creditors — All creditors & payables PDF\n"
+            "/pdf ledger <party> — Full party ledger statement PDF\n"
+            "/pdf pnl | bs | tb | cash | sales | purchase | stock | daybook | gst\n"
+            "Or simply add \"pdf\" to any message (e.g. \"all debtors pdf\", \"Das tractors pdf\")!\n"
+            "Long lists that exceed Telegram's limit also switch to PDF automatically.\n\n"
             "Instant Quick Commands (zero AI wait):\n"
             "/overview — Consolidated CEO snapshot (all companies)\n"
             "/companies — Synced companies & last sync times\n"
@@ -276,6 +286,117 @@ class TallyTelegramBot:
             bio2.name = filename
             await update.effective_message.reply_photo(photo=bio2, caption=trimmed)
 
+    async def _send_single_document(
+        self, update: Update, pdf_bytes: bytes, filename: str, caption: str
+    ) -> None:
+        """Send strictly ONE Telegram message: multi-page PDF document + clean HTML caption."""
+        if not update.effective_message:
+            return
+        safe_fname = filename if filename and filename.lower().endswith(".pdf") else "tally_report.pdf"
+        trimmed = trim_for_caption(caption, max_len=920)
+        html_caption = markdown_to_telegram_html(trimmed)
+        if len(html_caption) > 1020:
+            html_caption = markdown_to_telegram_html(trim_for_caption(caption, max_len=780))
+
+        bio = io.BytesIO(pdf_bytes)
+        bio.name = safe_fname
+        try:
+            await update.effective_message.reply_document(
+                document=bio,
+                filename=safe_fname,
+                caption=html_caption,
+                parse_mode=ParseMode.HTML,
+            )
+        except BadRequest:
+            bio2 = io.BytesIO(pdf_bytes)
+            bio2.name = safe_fname
+            await update.effective_message.reply_document(
+                document=bio2,
+                filename=safe_fname,
+                caption=trimmed,
+            )
+
+    async def cmd_pdf(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Instant zero-AI command to generate complete printable PDF reports."""
+        if not await self._guard(update):
+            return
+        if not update.effective_message or not update.effective_chat:
+            return
+
+        if not context.args:
+            guide = (
+                "**PDF Report Generator** (Zero-AI, Instant, Full Data):\n\n"
+                "• `/pdf debtors` — Complete list of ALL Sundry Debtors + ageing\n"
+                "• `/pdf creditors` — Complete list of ALL Sundry Creditors\n"
+                "• `/pdf ledger <party name>` — Complete chronological party ledger\n"
+                "• `/pdf pnl` — Full Profit & Loss with ledger breakdown\n"
+                "• `/pdf bs` — Complete Balance Sheet\n"
+                "• `/pdf tb` — Group-wise Trial Balance\n"
+                "• `/pdf cash` — Cash, Bank & OD accounts\n"
+                "• `/pdf sales` / `/pdf purchase` — Monthly, Party & Item register\n"
+                "• `/pdf stock` — Complete inventory valuation\n"
+                "• `/pdf daybook` — Full Daybook vouchers\n"
+                "• `/pdf gst` — GST Output / ITC / Net Payable\n"
+                "• `/pdf overview` — Executive multi-company overview\n\n"
+                "_Tip: You can also add \"pdf\" to any normal chat message!_"
+            )
+            await self._send_html_text(update, guide)
+            return
+
+        await context.bot.send_chat_action(
+            chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_DOCUMENT
+        )
+
+        sub = context.args[0].strip().lower()
+        rest = " ".join(context.args[1:]).strip() or None
+        full_arg = " ".join(context.args).strip()
+
+        direct_types = {
+            "debtors", "debtor", "receivables", "receivable", "ageing", "aging", "overdue",
+            "creditors", "creditor", "payables", "payable",
+            "pnl", "p&l", "profit", "expenses",
+            "bs", "balance_sheet", "balancesheet",
+            "tb", "trial_balance", "trialbalance",
+            "cash", "bank", "cash_bank",
+            "sales", "sale", "purchase", "purchases",
+            "daybook", "entries", "vouchers",
+            "stock", "inventory", "items",
+            "gst", "tax",
+            "overview", "dashboard", "summary",
+        }
+
+        def _render_pdf() -> tuple[Optional[bytes], str, str]:
+            with get_db_session() as session:
+                eng = TallyAccountingEngine(session)
+                if sub in ("ledger", "party", "khata", "statement"):
+                    if not rest:
+                        return None, "", "Usage: `/pdf ledger <party name>` (e.g. `/pdf ledger Das Tractors`)"
+                    pdf_b, fname, cap, _ = generate_pdf_by_type(eng, "ledger", ledger_query=rest)
+                    return pdf_b, fname, cap
+                if sub in direct_types:
+                    pdf_b, fname, cap, _ = generate_pdf_by_type(eng, sub, company_query=rest)
+                    return pdf_b, fname, cap
+
+                # Smart natural fallback (e.g. `/pdf balance sheet`, `/pdf profit and loss`, `/pdf Das tractors`)
+                routed = try_fast_route(session, f"{full_arg} pdf")
+                if routed is not None:
+                    text_out, media_out = routed
+                    if media_out and media_out[0][0].startswith(PDF_MAGIC):
+                        return media_out[0][0], media_out[0][1], text_out
+                    return None, "", text_out
+
+                return (
+                    None,
+                    "",
+                    f"Could not match PDF report for `{full_arg}`. Try `/pdf debtors`, `/pdf ledger <party>`, `/pdf pnl`, `/pdf bs`, `/pdf cash`, `/pdf sales`, `/pdf stock`, `/pdf daybook`, or `/pdf gst`.",
+                )
+
+        pdf_bytes, filename, caption = await asyncio.to_thread(_render_pdf)
+        if pdf_bytes is None:
+            await self._send_html_text(update, caption)
+            return
+        await self._send_single_document(update, pdf_bytes, filename, caption)
+
     async def _send_visual_command(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE, chart_type: str
     ) -> None:
@@ -350,9 +471,17 @@ class TallyTelegramBot:
             await self._send_html_text(update, friendly)
             return
 
-        # Always respond with ONE single message (PNG visual dashboard + formatted HTML caption)
+        # Always respond with ONE single message (PDF document OR PNG visual dashboard + formatted HTML caption)
         if images:
-            await self._send_single_photo(update, images[0][0], answer, filename="tally_dashboard.png")
+            media_bytes, media_meta = images[0]
+            if media_bytes.startswith(PDF_MAGIC):
+                await context.bot.send_chat_action(
+                    chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_DOCUMENT
+                )
+                fname = media_meta if media_meta and media_meta.lower().endswith(".pdf") else "tally_report.pdf"
+                await self._send_single_document(update, media_bytes, fname, answer)
+            else:
+                await self._send_single_photo(update, media_bytes, answer, filename="tally_dashboard.png")
         else:
             await self._send_html_text(update, answer)
 
@@ -367,6 +496,7 @@ class TallyTelegramBot:
         app = Application.builder().token(token).build()
         app.add_handler(CommandHandler("myid", self.cmd_myid))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_start))
+        app.add_handler(CommandHandler("pdf", self.cmd_pdf))
         app.add_handler(CommandHandler("dashboard", self.cmd_dashboard))
         app.add_handler(CommandHandler("saleschart", self.cmd_saleschart))
         app.add_handler(CommandHandler("ageing", self.cmd_ageing))

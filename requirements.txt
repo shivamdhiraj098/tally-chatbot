@@ -22,9 +22,10 @@ python-telegram-bot>=21.9
 rapidfuzz>=3.10.0
 tenacity>=9.0.0
 
-# Visual Dashboards (PNG charts for Telegram)
+# Visual Dashboards & PDF Reports (PNG charts + multi-page PDFs for Telegram)
 matplotlib>=3.9.0
 Pillow>=10.4.0
+fpdf2>=2.8.1
 
 # Testing
 pytest>=8.3.0

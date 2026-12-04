@@ -275,10 +275,47 @@ def build_gemini_tools() -> list[types.Tool]:
             ),
         ),
         types.FunctionDeclaration(
+            name="generate_pdf_report",
+            description=(
+                "Generate a complete multi-page printable PDF report (with ALL rows, no truncation) and attach it "
+                "directly to the Telegram reply. Use whenever the user asks for a PDF ('in pdf', 'pdf bhejo', "
+                "'export pdf') OR asks for a complete/full list that has too many rows for a single chat message "
+                "(e.g. 'all 86 debtors', 'full ledger statement', 'all stock items', 'full daybook'). "
+                "report_type options: 'receivables', 'payables', 'ledger', 'pnl', 'balance_sheet', 'trial_balance', "
+                "'cash_bank', 'sales', 'purchase', 'daybook', 'stock', 'gst', 'overview'."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "report_type": types.Schema(
+                        type=types.Type.STRING,
+                        description=(
+                            "One of: receivables, payables, ledger, pnl, balance_sheet, trial_balance, "
+                            "cash_bank, sales, purchase, daybook, stock, gst, overview"
+                        ),
+                    ),
+                    "company_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional company name (omit or 'all' for default/consolidated).",
+                    ),
+                    "ledger_name": types.Schema(
+                        type=types.Type.STRING,
+                        description="Required when report_type is 'ledger' (party/ledger name).",
+                    ),
+                    "from_date": types.Schema(type=types.Type.STRING, description="Optional YYYY-MM-DD start date."),
+                    "to_date": types.Schema(type=types.Type.STRING, description="Optional YYYY-MM-DD end date."),
+                    "as_of_date": types.Schema(type=types.Type.STRING, description="Optional YYYY-MM-DD as-of date."),
+                    "voucher_type": types.Schema(type=types.Type.STRING, description="Optional voucher type filter for daybook."),
+                    "min_overdue_days": types.Schema(type=types.Type.INTEGER, description="Optional minimum overdue days filter."),
+                },
+                required=["report_type"],
+            ),
+        ),
+        types.FunctionDeclaration(
             name="run_safe_readonly_sql",
             description=(
                 "Fallback tool ONLY when none of the specialized accounting tools can answer a custom analytical "
-                "or cross-company query. Executes a strictly read-only SELECT query (max 50 rows). "
+                "or cross-company query. Executes a strictly read-only SELECT query (default max 50 rows, up to 500 when exporting full lists). "
                 "Tables: companies, account_groups, ledgers, vouchers (filter is_deleted=false AND is_cancelled=false "
                 "AND is_optional=false), voucher_ledger_entries (amount<0 is Dr, amount>0 is Cr; also debit_amount, "
                 "credit_amount), bill_allocations, stock_items, voucher_inventory_entries."
@@ -289,6 +326,10 @@ def build_gemini_tools() -> list[types.Tool]:
                     "sql_query": types.Schema(
                         type=types.Type.STRING,
                         description="Single read-only SELECT or WITH query without semicolons or comments.",
+                    ),
+                    "max_rows": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Optional row cap (default 50; set up to 500 for full PDF exports).",
                     ),
                 },
                 required=["sql_query"],
@@ -324,6 +365,25 @@ def execute_tool(
             if media_out is not None:
                 media_out.append((png_bytes, caption))
             return {**summary, "image_attached": True}
+        if tool_name == "generate_pdf_report":
+            from backend.visuals.pdf_reports import generate_pdf_by_type
+
+            pdf_bytes, filename, caption, summary = generate_pdf_by_type(
+                engine,
+                report_type=str(args.get("report_type") or "overview"),
+                company_query=args.get("company_name"),
+                ledger_query=args.get("ledger_name"),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
+                as_of_date=_opt_date(args.get("as_of_date")),
+                voucher_type=args.get("voucher_type"),
+                min_overdue_days=int(args.get("min_overdue_days") or 0),
+            )
+            if pdf_bytes is None:
+                return summary
+            if media_out is not None:
+                media_out.append((pdf_bytes, filename))
+            return {**summary, "pdf_attached": True, "filename": filename, "caption_hint": caption}
         if tool_name == "list_companies":
             return engine.list_companies()
         if tool_name == "get_multi_company_overview":
@@ -394,7 +454,12 @@ def execute_tool(
                 to_date=_opt_date(args.get("to_date")),
             )
         if tool_name == "run_safe_readonly_sql":
-            return engine.run_safe_readonly_sql(sql_query=str(args.get("sql_query", "")))
+            raw_max = int(args.get("max_rows") or 50)
+            capped_max = max(1, min(raw_max, 500))
+            return engine.run_safe_readonly_sql(
+                sql_query=str(args.get("sql_query", "")),
+                max_rows=capped_max,
+            )
 
         return {"error": f"Unknown tool '{tool_name}'."}
     except Exception as exc:

@@ -22,23 +22,59 @@ from backend.accounting.engine import TallyAccountingEngine
 from backend.db.engine import get_database_diagnostics
 from backend.db.schema import Company, Ledger
 from backend.visuals.charts import generate_visual_by_type
+from backend.visuals.pdf_reports import generate_pdf_by_type
 from shared.formatting import format_inr_short
 
 # Queries with analytical reasoning words should go to Gemini AI instead of the fast router
 _COMPLEX_QUERY_RE = re.compile(
     r"\b(why|compare|comparison|versus|vs\.?|difference|explain|analyze|analyse|"
     r"reason|forecast|predict|growth|percentage\s+change|kyun|kyon|kaise|antar|tulna|"
-    r"between\s+\w+\s+and|more\s+than|less\s+than|greater\s+than|highest\s+month|lowest\s+month)\b",
+    r"between\s+\w+\s+and|more\s+than|less\s+than|greater\s+than|above\s+\d|below\s+\d|"
+    r"highest\s+month|lowest\s+month)\b",
     re.IGNORECASE,
 )
+
+# Explicit PDF export intent (English, Hindi, Hinglish)
+_WANTS_PDF_RE = re.compile(
+    r"\b(pdf|in\s+pdf|as\s+pdf|pdf\s+format|pdf\s+file|pdf\s+report|"
+    r"pdf\s+bhejo|pdf\s+do|pdf\s+me|pdf\s+mein|export\s+pdf|download\s+pdf)\b",
+    re.IGNORECASE,
+)
+
+# Explicit full/complete list intent (auto-switches to multi-page PDF when row count overflows Telegram)
+_WANTS_FULL_LIST_RE = re.compile(
+    r"\b(list\s+of\s+all|all\s+\d+\s+|all\s+debtors|all\s+creditors|all\s+parties|"
+    r"all\s+customers|all\s+suppliers|all\s+entries|all\s+vouchers|all\s+transactions|"
+    r"all\s+items|all\s+stock|full\s+list|complete\s+list|entire\s+list|"
+    r"full\s+ledger|complete\s+ledger|full\s+statement|complete\s+statement|"
+    r"full\s+daybook|full\s+stock|full\s+report|sabhi|saare|sare|pura|poora|puri|poori)\b",
+    re.IGNORECASE,
+)
+
+AUTO_PDF_PARTY_THRESHOLD = 10
+AUTO_PDF_LIST_THRESHOLD = 15
+
+
+def wants_pdf_request(text: str) -> bool:
+    """Return True when the user explicitly requests output in PDF format."""
+    return bool(_WANTS_PDF_RE.search(text or ""))
+
+
+def wants_full_list_request(text: str) -> bool:
+    """Return True when the user asks for an untruncated / full list of rows."""
+    return bool(_WANTS_FULL_LIST_RE.search(text or ""))
+
 
 # Noise words stripped when extracting a party/ledger name from free text
 _LEDGER_STOPWORDS = {
     "ledger", "ledgers", "statement", "stament", "statment", "stmt", "account", "ac", "a/c",
     "khata", "hisab", "hisaab", "balance", "bal", "party", "customer", "supplier", "vendor",
-    "show", "give", "get", "tell", "me", "my", "our", "the", "of", "for", "ka", "ki", "ke",
-    "ko", "se", "batao", "dikhao", "bhejo", "chahiye", "please", "pls", "plz", "detail",
-    "details", "summary", "report", "full", "all", "outstanding", "pending", "due", "bill", "bills",
+    "show", "give", "get", "tell", "send", "me", "my", "our", "the", "of", "for", "in", "as",
+    "ka", "ki", "ke", "ko", "se", "mein", "batao", "dikhao", "bhejo", "chahiye", "do", "de",
+    "please", "pls", "plz", "detail", "details", "summary", "report", "full", "all",
+    "complete", "entire", "list", "outstanding", "pending", "due", "bill", "bills",
+    "pdf", "format", "file", "export", "download", "sabhi", "saare", "sare", "pura", "poora",
+    "puri", "poori",
 }
 
 
@@ -116,20 +152,55 @@ def _has_any(text_low: str, keywords: tuple[str, ...]) -> bool:
     return False
 
 
+def _return_pdf_response(
+    engine: TallyAccountingEngine,
+    report_type: str,
+    *,
+    company_query: Optional[str] = None,
+    ledger_query: Optional[str] = None,
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+    as_of_date: Optional[date] = None,
+    voucher_type: Optional[str] = None,
+    min_overdue_days: int = 0,
+    auto_overflow_note: Optional[str] = None,
+) -> tuple[str, list[tuple[bytes, str]]]:
+    """Generate a complete multi-page PDF and return (caption, [(pdf_bytes, filename)])."""
+    pdf_bytes, filename, caption, _summary = generate_pdf_by_type(
+        engine,
+        report_type=report_type,
+        company_query=company_query,
+        ledger_query=ledger_query,
+        from_date=from_date,
+        to_date=to_date,
+        as_of_date=as_of_date,
+        voucher_type=voucher_type,
+        min_overdue_days=min_overdue_days,
+    )
+    if pdf_bytes is None:
+        return caption, []
+    if auto_overflow_note:
+        caption = f"{auto_overflow_note}\n\n{caption}"
+    return caption, [(pdf_bytes, filename)]
+
+
 def try_fast_route(
     session: Session, user_message: str
 ) -> Optional[tuple[str, list[tuple[bytes, str]]]]:
-    """Attempt an instant (<2s, 0-Gemini-token) structured answer + PNG visual dashboard.
+    """Attempt an instant (<2s, 0-Gemini-token) structured answer + PNG visual or PDF report.
 
-    Returns `(formatted_text, [(png_bytes, caption)])` if matched, or `None` to fall back to Gemini AI.
+    Returns `(formatted_text, [(media_bytes, label_or_filename)])` if matched, or `None` to fall back to Gemini AI.
     """
     raw = (user_message or "").strip()
-    if not raw or len(raw) > 140:
+    if not raw or len(raw) > 200:
         return None
 
     text_low = raw.lower()
     if _COMPLEX_QUERY_RE.search(text_low):
         return None
+
+    wants_pdf = wants_pdf_request(text_low)
+    wants_full = wants_full_list_request(text_low)
 
     engine = TallyAccountingEngine(session)
     comp_info = engine.list_companies()
@@ -166,6 +237,22 @@ def try_fast_route(
         )
         if "error" in res:
             return res["error"], []
+
+        party_count = int(res.get("party_count", 0))
+        if wants_pdf or (wants_full and party_count > AUTO_PDF_PARTY_THRESHOLD):
+            note = (
+                None
+                if wants_pdf
+                else f"Full list of all **{party_count} debtors** exceeds Telegram's message limit — complete multi-page PDF attached!"
+            )
+            return _return_pdf_response(
+                engine,
+                "receivables",
+                company_query=res["company_name"],
+                min_overdue_days=overdue_days,
+                auto_overflow_note=note,
+            )
+
         png, _, _ = generate_visual_by_type(engine, "receivables_ageing", company_query=res["company_name"])
         top_lines = [
             f"{i}. {p['party_name']}: **{format_inr_short(p['outstanding'])}**"
@@ -174,13 +261,15 @@ def try_fast_route(
         age = res.get("billwise_ageing", {})
         over_90 = age.get("over_90_days", {}).get("amount", 0)
         lines = [
-            f"**{res['company_name']}** — Receivables ({res['party_count']} Debtors)",
+            f"**{res['company_name']}** — Receivables ({party_count} Debtors)",
             f"• **Total Outstanding:** {res['total_outstanding_short']} ({res['total_outstanding_formatted']})",
         ]
         if over_90 > 0:
             lines.append(f"• **Overdue >90 Days:** {format_inr_short(over_90)}")
         if top_lines:
             lines.append("\n**Top Debtors:**\n" + "\n".join(top_lines))
+        if party_count > AUTO_PDF_PARTY_THRESHOLD:
+            lines.append(f"\n_Tip: Reply \"all debtors pdf\" for the complete {party_count}-party PDF._")
         lines.append(f"\n_Data as of: {res.get('last_sync_at') or 'N/A'}_")
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
@@ -197,17 +286,35 @@ def try_fast_route(
         )
         if "error" in res:
             return res["error"], []
+
+        party_count = int(res.get("party_count", 0))
+        if wants_pdf or (wants_full and party_count > AUTO_PDF_PARTY_THRESHOLD):
+            note = (
+                None
+                if wants_pdf
+                else f"Full list of all **{party_count} creditors** exceeds Telegram's message limit — complete multi-page PDF attached!"
+            )
+            return _return_pdf_response(
+                engine,
+                "payables",
+                company_query=res["company_name"],
+                min_overdue_days=overdue_days,
+                auto_overflow_note=note,
+            )
+
         png, _, _ = generate_visual_by_type(engine, "payables_ageing", company_query=res["company_name"])
         top_lines = [
             f"{i}. {p['party_name']}: **{format_inr_short(p['outstanding'])}**"
             for i, p in enumerate(res.get("top_parties", [])[:5], start=1)
         ]
         lines = [
-            f"**{res['company_name']}** — Payables ({res['party_count']} Creditors)",
+            f"**{res['company_name']}** — Payables ({party_count} Creditors)",
             f"• **Total Payable:** {res['total_outstanding_short']} ({res['total_outstanding_formatted']})",
         ]
         if top_lines:
             lines.append("\n**Top Creditors:**\n" + "\n".join(top_lines))
+        if party_count > AUTO_PDF_PARTY_THRESHOLD:
+            lines.append(f"\n_Tip: Reply \"all creditors pdf\" for the complete {party_count}-party PDF._")
         lines.append(f"\n_Data as of: {res.get('last_sync_at') or 'N/A'}_")
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
@@ -231,6 +338,33 @@ def try_fast_route(
         db = engine.get_daybook(company_hint, from_date=target_dt, to_date=target_dt, limit=6)
         if "error" in db:
             return db["error"], []
+
+        if wants_pdf:
+            if db["total_vouchers"] == 0 and target_dt is not None:
+                return _return_pdf_response(
+                    engine,
+                    "daybook",
+                    company_query=db["company_name"],
+                    auto_overflow_note=f"No entries recorded on {db['period']} yet — attached the latest active Daybook PDF instead.",
+                )
+            return _return_pdf_response(
+                engine,
+                "daybook",
+                company_query=db["company_name"],
+                from_date=target_dt,
+                to_date=target_dt,
+            )
+
+        if wants_full and db["total_vouchers"] > AUTO_PDF_LIST_THRESHOLD:
+            return _return_pdf_response(
+                engine,
+                "daybook",
+                company_query=db["company_name"],
+                from_date=target_dt,
+                to_date=target_dt,
+                auto_overflow_note=f"All **{db['total_vouchers']} daybook entries** exceed Telegram's message limit — complete PDF attached!",
+            )
+
         png, _, _ = generate_visual_by_type(
             engine, "daybook", company_query=db["company_name"], from_date=target_dt, to_date=target_dt
         )
@@ -270,6 +404,19 @@ def try_fast_route(
             c_name, l_name = matched
             stmt = engine.get_ledger_statement(c_name, l_name, limit=5)
             if "error" not in stmt:
+                if wants_pdf or (wants_full and stmt["total_transactions"] > AUTO_PDF_LIST_THRESHOLD):
+                    note = (
+                        None
+                        if wants_pdf
+                        else f"Full statement has **{stmt['total_transactions']} entries** — complete multi-page Ledger PDF attached!"
+                    )
+                    return _return_pdf_response(
+                        engine,
+                        "ledger",
+                        company_query=c_name,
+                        ledger_query=l_name,
+                        auto_overflow_note=note,
+                    )
                 png, _, _ = generate_visual_by_type(engine, "ledger_statement", company_query=c_name, ledger_query=l_name)
                 lines = [
                     f"**{stmt['ledger_name']}** ({c_name})",
@@ -284,6 +431,8 @@ def try_fast_route(
     # 5. Cash & Bank Balance
     # ------------------------------------------------------------------
     if _has_any(text_low, ("cash", "cashbook", "cash book", "bank", "bank balance", "paisa kitna", "liquid")):
+        if wants_pdf:
+            return _return_pdf_response(engine, "cash_bank", company_query=company_hint)
         cb = engine.get_cash_and_bank_balances(company_hint)
         if "error" in cb:
             return cb["error"], []
@@ -304,6 +453,8 @@ def try_fast_route(
     # 6. Profit & Loss / Expenses
     # ------------------------------------------------------------------
     if _has_any(text_low, ("profit", "loss", "pnl", "p&l", "p & l", "expense", "expenses", "kharcha", "munafa", "nuksan")):
+        if wants_pdf:
+            return _return_pdf_response(engine, "pnl", company_query=company_hint)
         pnl = engine.get_profit_and_loss(company_hint)
         if "error" in pnl:
             return pnl["error"], []
@@ -321,9 +472,32 @@ def try_fast_route(
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
     # ------------------------------------------------------------------
-    # 7. Balance Sheet
+    # 7. Trial Balance
+    # ------------------------------------------------------------------
+    if _has_any(text_low, ("trial balance", "trialbalance", "tb")):
+        if wants_pdf or wants_full:
+            return _return_pdf_response(engine, "trial_balance", company_query=company_hint)
+        tb = engine.get_trial_balance(company_hint)
+        if "error" in tb:
+            return tb["error"], []
+        png, _, _ = generate_visual_by_type(engine, "balance_sheet", company_query=tb["company_name"])
+        status = "Balanced (₹0 diff)" if tb["is_balanced"] else f"Diff: ₹{tb['difference']}"
+        lines = [
+            f"**{tb['company_name']}** — Trial Balance ({tb['period']})",
+            f"• **Total Debit:** **{tb['total_debit_formatted']}**",
+            f"• **Total Credit:** **{tb['total_credit_formatted']}**",
+            f"• **Status:** {status} ({len(tb['groups'])} groups)",
+            f"\n_Tip: Reply \"trial balance pdf\" for the full group-wise PDF._",
+            f"_Data as of: {tb.get('last_sync_at') or 'N/A'}_",
+        ]
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 8. Balance Sheet
     # ------------------------------------------------------------------
     if _has_any(text_low, ("balance sheet", "balancesheet", "bs", "assets", "liabilities")):
+        if wants_pdf:
+            return _return_pdf_response(engine, "balance_sheet", company_query=company_hint)
         bs = engine.get_balance_sheet(company_hint)
         if "error" in bs:
             return bs["error"], []
@@ -340,13 +514,22 @@ def try_fast_route(
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
     # ------------------------------------------------------------------
-    # 8. Sales & Purchases Summary
+    # 9. Sales & Purchases Summary
     # ------------------------------------------------------------------
     if _has_any(text_low, ("sales", "sale", "revenue", "turnover", "bikri", "purchase", "purchases", "kharidi")):
         mode = "purchase" if _has_any(text_low, ("purchase", "purchases", "kharidi")) and not _has_any(text_low, ("sales", "sale", "bikri")) else "sales"
+        if wants_pdf:
+            return _return_pdf_response(engine, mode, company_query=company_hint)
         res = engine.get_sales_purchase_summary(company_hint, mode=mode, group_by="month")
         if "error" in res:
             return res["error"], []
+        if wants_full and res.get("voucher_count", 0) > AUTO_PDF_LIST_THRESHOLD:
+            return _return_pdf_response(
+                engine,
+                mode,
+                company_query=res["company_name"],
+                auto_overflow_note=f"Complete {mode} breakdown ({res['voucher_count']} vouchers) attached as PDF!",
+            )
         png, _, _ = generate_visual_by_type(engine, "sales_trend", company_query=res["company_name"])
         recent_m = res.get("breakdown", [])[-4:]
         m_lines = [f"• {r['key']}: **{r['formatted']}** ({r['voucher_count']} bills)" for r in recent_m]
@@ -359,12 +542,24 @@ def try_fast_route(
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
     # ------------------------------------------------------------------
-    # 9. Stock / Inventory
+    # 10. Stock / Inventory
     # ------------------------------------------------------------------
     if _has_any(text_low, ("stock", "inventory", "maal", "godown")):
         st = engine.get_stock_summary(company_hint, limit=5)
         if "error" in st:
             return st["error"], []
+        if wants_pdf or (wants_full and st["item_count"] > AUTO_PDF_LIST_THRESHOLD):
+            note = (
+                None
+                if wants_pdf
+                else f"Complete list of all **{st['item_count']} stock items** exceeds Telegram's message limit — full PDF attached!"
+            )
+            return _return_pdf_response(
+                engine,
+                "stock",
+                company_query=st["company_name"],
+                auto_overflow_note=note,
+            )
         png, _, _ = generate_visual_by_type(engine, "executive_dashboard", company_query=st["company_name"])
         top_i = [f"• {i['name']}: {i['closing_qty']:g} {i['unit'] or ''} (**{i['formatted_value']}**)" for i in st["items"][:5]]
         lines = [
@@ -377,9 +572,11 @@ def try_fast_route(
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
     # ------------------------------------------------------------------
-    # 10. GST Summary
+    # 11. GST Summary
     # ------------------------------------------------------------------
     if _has_any(text_low, ("gst", "cgst", "sgst", "igst", "tax")):
+        if wants_pdf:
+            return _return_pdf_response(engine, "gst", company_query=company_hint)
         gst = engine.get_gst_summary(company_hint)
         if "error" in gst:
             return gst["error"], []
@@ -394,15 +591,17 @@ def try_fast_route(
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
     # ------------------------------------------------------------------
-    # 11. Dashboard / Business Overview / Summary
+    # 12. Dashboard / Business Overview / Summary
     # ------------------------------------------------------------------
     if _has_any(text_low, ("dashboard", "overview", "summary", "business status", "report", "kaisa chal raha")):
+        if wants_pdf:
+            return _return_pdf_response(engine, "overview", company_query=company_hint)
         png, caption, _ = generate_visual_by_type(engine, "executive_dashboard", company_query=company_hint)
         if png:
             return caption, [(png, caption)]
 
     # ------------------------------------------------------------------
-    # 12. Direct Party Name Lookup (even without typing the word "ledger"!)
+    # 13. Direct Party Name Lookup (even without typing the word "ledger"!)
     #     High threshold (82%) so normal questions still fall through to Gemini AI.
     # ------------------------------------------------------------------
     matched_direct = _try_fuzzy_ledger(session, company_hint, raw, min_score=82)
@@ -410,6 +609,19 @@ def try_fast_route(
         c_name, l_name = matched_direct
         stmt = engine.get_ledger_statement(c_name, l_name, limit=5)
         if "error" not in stmt:
+            if wants_pdf or (wants_full and stmt["total_transactions"] > AUTO_PDF_LIST_THRESHOLD):
+                note = (
+                    None
+                    if wants_pdf
+                    else f"Full statement has **{stmt['total_transactions']} entries** — complete multi-page Ledger PDF attached!"
+                )
+                return _return_pdf_response(
+                    engine,
+                    "ledger",
+                    company_query=c_name,
+                    ledger_query=l_name,
+                    auto_overflow_note=note,
+                )
             png, _, _ = generate_visual_by_type(engine, "ledger_statement", company_query=c_name, ledger_query=l_name)
             lines = [
                 f"**{stmt['ledger_name']}** ({c_name})",

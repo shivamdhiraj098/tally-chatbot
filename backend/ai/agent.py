@@ -22,14 +22,27 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.accounting.engine import TallyAccountingEngine
-from backend.ai.fast_router import try_fast_route
+from backend.ai.fast_router import (
+    try_fast_route,
+    wants_full_list_request,
+    wants_pdf_request,
+)
 from backend.ai.tools import build_gemini_tools, execute_tool
 from backend.config import get_settings
 from backend.db.schema import Company
 from backend.visuals.charts import generate_visual_by_type
+from backend.visuals.pdf_reports import (
+    generate_pdf_by_type,
+    make_pdf_filename,
+    render_generic_text_pdf,
+    render_table_pdf,
+)
 from shared.formatting import fy_label, get_indian_fy, parse_tally_date
 
 logger = logging.getLogger(__name__)
+
+PDF_MAGIC = b"%PDF-"
+AUTO_PDF_TEXT_THRESHOLD = 950
 
 
 def _get_company_context_line(session: Session) -> str:
@@ -60,11 +73,13 @@ Current Indian Financial Year: {fy_label(today)} ({fy_start.isoformat()} to {fy_
 STRICT RULES:
 1. ZERO HALLUCINATION: NEVER guess or invent any financial figure, balance, party name, or date. Always call the matching tool directly (do NOT call `list_companies` first since synced companies are already listed above!).
 2. ONE SINGLE DIRECT CALL: Call the exact tool for the question in 1 step (e.g., `get_outstanding_bills`, `get_ledger_statement`, `get_cash_and_bank_balances`, `get_profit_and_loss`, `get_balance_sheet`, `get_sales_purchase_summary`, `get_daybook`, `get_stock_summary`, `get_gst_summary`).
-3. VISUAL DASHBOARD IS AUTO-ATTACHED: Our system AUTOMATICALLY attaches the matching PNG visual dashboard image to every data answer — you do NOT need to call `generate_dashboard_chart` separately unless the user explicitly asks for a different chart type!
+3. VISUAL DASHBOARD & PDF REPORTS:
+   - For normal concise answers, our system AUTOMATICALLY attaches the matching PNG visual dashboard — do NOT call `generate_dashboard_chart` unless the user asks for a specific chart type.
+   - Whenever the user explicitly asks for a **PDF** ("in pdf", "pdf format", "pdf bhejo", "export pdf") OR asks for a **full/complete long list** (>10 parties/items/entries that won't fit in one chat message), call `generate_pdf_report` directly (or `run_safe_readonly_sql` with `max_rows=500` for custom filtered lists — our system automatically converts large SQL results to a multi-page PDF!).
 4. ULTRA-CONCISE SINGLE-MESSAGE FORMAT (CRITICAL — MUST STAY UNDER 750 CHARACTERS):
    - Reply in the same language the user writes in (simple English, Hindi, or Hinglish).
-   - Answer ONLY what was asked in 3–6 crisp lines (so it fits neatly as a single Telegram photo caption).
-   - NEVER list 20–30 rows; give the headline total + top 3–5 items only (the attached visual shows the full chart!).
+   - Answer ONLY what was asked in 3–6 crisp lines (so it fits neatly as a single Telegram photo or PDF caption).
+   - NEVER paste 20–80 rows into chat text; give the headline total + top 3–5 highlights and attach the PDF for complete lists!
    - Use Indian Rupee formatting (₹12,45,670 / ₹12.46 Lakh / ₹1.25 Cr).
 5. IF YOU CANNOT ANSWER:
    - If data is missing, no entries exist on that date, or a feature isn't supported (e.g. Payroll, e-Way Bill, or editing Tally), clearly state WHY in 1–2 plain sentences.
@@ -146,6 +161,128 @@ def _auto_render_visual_for_tools(
         except Exception:
             logger.exception("Auto visual rendering failed for tool=%s", t_name)
     return None
+
+
+def _auto_render_pdf_for_tools(
+    session: Session,
+    called_tools: list[tuple[str, dict[str, Any], dict[str, Any]]],
+    user_message: str,
+    final_text: str,
+) -> Optional[tuple[bytes, str, Optional[str]]]:
+    """Generate a full multi-page PDF from executed tools or long AI text.
+
+    Returns `(pdf_bytes, filename, optional_caption)` or `None`.
+    """
+    engine = TallyAccountingEngine(session)
+    sync_ts = ""
+    comp_name: Optional[str] = None
+
+    for t_name, t_args, t_res in reversed(called_tools):
+        if not isinstance(t_res, dict) or "error" in t_res:
+            continue
+        comp = t_args.get("company_name") or t_res.get("company_name")
+        if comp and not comp_name:
+            comp_name = str(comp)
+        if t_res.get("last_sync_at") and not sync_ts:
+            sync_ts = str(t_res["last_sync_at"])
+
+        as_of = parse_tally_date(t_args.get("as_of_date")) if t_args.get("as_of_date") else None
+        from_dt = parse_tally_date(t_args.get("from_date")) if t_args.get("from_date") else None
+        to_dt = parse_tally_date(t_args.get("to_date")) if t_args.get("to_date") else None
+
+        try:
+            if t_name == "run_safe_readonly_sql" and t_res.get("rows") and t_res.get("columns"):
+                title = (user_message or "Custom Tally Report").strip()[:75]
+                pdf_bytes = render_table_pdf(
+                    title=title,
+                    columns=t_res["columns"],
+                    rows=t_res["rows"],
+                    subtitle=f"{comp_name or 'Tally Database'}  |  {t_res.get('row_count', len(t_res['rows']))} matching rows",
+                    sync_ts=sync_ts or "Latest Sync",
+                )
+                fname = make_pdf_filename(comp_name, "Custom_Report")
+                return pdf_bytes, fname, None
+
+            report_map = {
+                "get_profit_and_loss": "pnl",
+                "get_balance_sheet": "balance_sheet",
+                "get_trial_balance": "trial_balance",
+                "get_cash_and_bank_balances": "cash_bank",
+                "get_daybook": "daybook",
+                "get_stock_summary": "stock",
+                "get_gst_summary": "gst",
+                "get_multi_company_overview": "overview",
+            }
+            if t_name == "get_outstanding_bills":
+                rtype = str(t_args.get("report_type") or "receivables").lower()
+                rt = "payables" if ("pay" in rtype or "cred" in rtype) else "receivables"
+                pdf_b, fname, cap, _ = generate_pdf_by_type(
+                    engine,
+                    rt,
+                    company_query=comp,
+                    as_of_date=as_of,
+                    min_overdue_days=int(t_args.get("min_overdue_days") or 0),
+                    party_query=t_args.get("party_name"),
+                )
+                if pdf_b:
+                    return pdf_b, fname, cap
+            elif t_name == "get_ledger_statement":
+                ldg = t_res.get("ledger_name") or t_args.get("ledger_name")
+                if ldg:
+                    pdf_b, fname, cap, _ = generate_pdf_by_type(
+                        engine, "ledger", company_query=comp, ledger_query=ldg, from_date=from_dt, to_date=to_dt
+                    )
+                    if pdf_b:
+                        return pdf_b, fname, cap
+            elif t_name == "get_sales_purchase_summary":
+                mode = str(t_args.get("mode") or "sales").lower()
+                rt = "purchase" if mode.startswith("pur") else "sales"
+                pdf_b, fname, cap, _ = generate_pdf_by_type(
+                    engine, rt, company_query=comp, from_date=from_dt, to_date=to_dt
+                )
+                if pdf_b:
+                    return pdf_b, fname, cap
+            elif t_name in report_map:
+                pdf_b, fname, cap, _ = generate_pdf_by_type(
+                    engine,
+                    report_map[t_name],
+                    company_query=comp,
+                    from_date=from_dt,
+                    to_date=to_dt,
+                    as_of_date=as_of,
+                    voucher_type=t_args.get("voucher_type"),
+                )
+                if pdf_b:
+                    return pdf_b, fname, cap
+        except Exception:
+            logger.exception("Auto PDF rendering failed for tool=%s", t_name)
+
+    # Generic long-text PDF fallback (e.g., custom multi-paragraph analysis or comparison)
+    if final_text and len(final_text.strip()) > 20:
+        try:
+            title = (user_message or "Tally AI Financial Report").strip()[:75]
+            pdf_bytes = render_generic_text_pdf(
+                title=title,
+                body_text=final_text,
+                subtitle=comp_name or "Tally AI Assistant Report",
+                sync_ts=sync_ts or "Latest Sync",
+            )
+            fname = make_pdf_filename(comp_name, "AI_Report")
+            return pdf_bytes, fname, None
+        except Exception:
+            logger.exception("Generic text PDF rendering failed")
+    return None
+
+
+def _condense_caption_for_pdf(text: str, max_len: int = 760) -> str:
+    """Keep Telegram PDF caption crisp and well inside Telegram's 1024-char caption limit."""
+    s = (text or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s.rfind("\n", 0, max_len - 70)
+    if cut <= 0:
+        cut = max_len - 70
+    return s[:cut].rstrip() + "\n\n_Full details exceed message limits — complete report attached as PDF._"
 
 
 class TallyAIAgent:
@@ -276,6 +413,9 @@ class TallyAIAgent:
         )
         working_contents = history + [user_content]
 
+        user_wants_pdf = wants_pdf_request(user_message)
+        user_wants_full = wants_full_list_request(user_message)
+
         final_text = ""
         for _round in range(self.max_tool_rounds):
             response = self._call_gemini_with_fallback(working_contents, system_instruction)
@@ -292,6 +432,9 @@ class TallyAIAgent:
             for fc in function_calls:
                 t_name = fc.name
                 t_args = dict(fc.args) if fc.args else {}
+                # When exporting PDF / full list via custom SQL, allow up to 500 rows cleanly
+                if t_name == "run_safe_readonly_sql" and (user_wants_pdf or user_wants_full) and "max_rows" not in t_args:
+                    t_args["max_rows"] = 500
                 logger.info("AI calling tool: %s(%s)", t_name, t_args)
                 result = execute_tool(session, t_name, t_args, media_out=media_out)
                 called_tools.append((t_name, t_args, result))
@@ -309,7 +452,31 @@ class TallyAIAgent:
                 "(e.g. a single report or party name)."
             )
 
-        # Auto-attach ONE contextual PNG dashboard whenever data was fetched (0 extra LLM calls!)
+        has_pdf = any(b.startswith(PDF_MAGIC) for b, _ in media_out)
+        sql_overflow = any(
+            tn == "run_safe_readonly_sql"
+            and isinstance(tr, dict)
+            and int(tr.get("row_count") or 0) > 10
+            for tn, _, tr in called_tools
+        )
+        text_overflow = len(final_text) > AUTO_PDF_TEXT_THRESHOLD
+
+        # Auto-upgrade to complete multi-page PDF when:
+        # 1) User explicitly requested PDF, OR
+        # 2) Response text exceeds Telegram's single-message caption limit, OR
+        # 3) User asked for a full list and SQL returned >10 rows.
+        if not has_pdf and (user_wants_pdf or text_overflow or (user_wants_full and sql_overflow)):
+            pdf_auto = _auto_render_pdf_for_tools(session, called_tools, user_message, final_text)
+            if pdf_auto is not None:
+                pdf_bytes, pdf_fname, pdf_cap = pdf_auto
+                media_out = [(pdf_bytes, pdf_fname)]
+                has_pdf = True
+                if not final_text and pdf_cap:
+                    final_text = pdf_cap
+                elif len(final_text) > AUTO_PDF_TEXT_THRESHOLD:
+                    final_text = _condense_caption_for_pdf(final_text)
+
+        # Auto-attach ONE contextual PNG dashboard whenever data was fetched and no PDF/image yet (0 extra LLM calls!)
         if not media_out and called_tools:
             auto_visual = _auto_render_visual_for_tools(session, called_tools)
             if auto_visual is not None:
@@ -318,9 +485,10 @@ class TallyAIAgent:
         if not final_text:
             final_text = media_out[0][1] if media_out else "I couldn't fetch data for that question. Please try rephrasing."
 
-        # Keep only the single best visual so the bot ALWAYS responds in 1 clean message
+        # Keep only the single best media attachment (prefer PDF if present) so bot ALWAYS replies in 1 clean message
         if len(media_out) > 1:
-            media_out = [media_out[-1]]
+            pdfs = [m for m in media_out if m[0].startswith(PDF_MAGIC)]
+            media_out = [pdfs[-1]] if pdfs else [media_out[-1]]
 
         self._histories[session_key].append(user_content)
         self._histories[session_key].append(
