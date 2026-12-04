@@ -60,13 +60,44 @@ def _iso_dt(dt: Optional[datetime]) -> Optional[str]:
     return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def _valid_voucher_filter(company_id: int, as_of: Optional[date] = None):
+# TallyPrime voucher types that NEVER post into financial ledgers, Cash, P&L, or Balance Sheet
+NON_ACCOUNTING_VOUCHER_TYPES_LOWER: tuple[str, ...] = (
+    "memo",
+    "memorandum",
+    "reversing journal",
+    "sales order",
+    "purchase order",
+    "delivery note",
+    "receipt note",
+    "rejections in",
+    "rejections out",
+    "material in",
+    "material out",
+    "physical stock",
+    "job work in order",
+    "job work out order",
+)
+
+
+def _valid_voucher_filter(
+    company_id: int,
+    as_of: Optional[date] = None,
+    include_non_accounting: bool = False,
+):
     clauses = [
         Voucher.company_id == company_id,
         Voucher.is_deleted.is_(False),
         Voucher.is_cancelled.is_(False),
         Voucher.is_optional.is_(False),
+        Voucher.is_postdated.is_(False),
     ]
+    if not include_non_accounting:
+        clauses.append(
+            or_(
+                Voucher.base_voucher_type.is_(None),
+                func.lower(Voucher.base_voucher_type).notin_(NON_ACCOUNTING_VOUCHER_TYPES_LOWER),
+            )
+        )
     if as_of is not None:
         clauses.append(Voucher.voucher_date <= as_of)
     return and_(*clauses)
@@ -1140,9 +1171,10 @@ class TallyAccountingEngine:
                 select(
                     VoucherInventoryEntry.stock_item_name,
                     VoucherInventoryEntry.unit,
-                    func.sum(VoucherInventoryEntry.quantity).label("qty"),
-                    func.sum(VoucherInventoryEntry.amount).label("amt"),
-                    func.count(func.distinct(Voucher.id)).label("vch_cnt"),
+                    Voucher.base_voucher_type,
+                    VoucherInventoryEntry.quantity,
+                    VoucherInventoryEntry.amount,
+                    Voucher.id.label("voucher_id"),
                 )
                 .join(Voucher, Voucher.id == VoucherInventoryEntry.voucher_id)
                 .where(
@@ -1150,18 +1182,33 @@ class TallyAccountingEngine:
                     Voucher.voucher_date >= start_dt,
                     Voucher.base_voucher_type.in_(target_vtypes),
                 )
-                .group_by(VoucherInventoryEntry.stock_item_name, VoucherInventoryEntry.unit)
             ).all()
+
+            item_agg: dict[tuple[str, Optional[str]], dict[str, Any]] = defaultdict(
+                lambda: {"qty": ZERO, "amt": ZERO, "vch_ids": set()}
+            )
+            for r in rows:
+                # Credit Note reduces Sales; Debit Note reduces Purchase
+                sign = (
+                    Decimal("-1")
+                    if r.base_voucher_type in ("Credit Note", "Debit Note")
+                    else Decimal("1")
+                )
+                key = (r.stock_item_name, r.unit)
+                item_agg[key]["qty"] += abs(_d(r.quantity)) * sign
+                item_agg[key]["amt"] += abs(_d(r.amount)) * sign
+                item_agg[key]["vch_ids"].add(r.voucher_id)
+
             items = [
                 {
-                    "item_name": r.stock_item_name,
-                    "unit": r.unit,
-                    "quantity": float(_d(r.qty)),
-                    "amount": float(abs(_d(r.amt))),
-                    "formatted": format_inr(abs(_d(r.amt)), sym),
-                    "voucher_count": int(r.vch_cnt),
+                    "item_name": item_name,
+                    "unit": unit,
+                    "quantity": float(vals["qty"]),
+                    "amount": float(vals["amt"]),
+                    "formatted": format_inr(vals["amt"], sym),
+                    "voucher_count": len(vals["vch_ids"]),
                 }
-                for r in rows
+                for (item_name, unit), vals in item_agg.items()
             ]
             items.sort(key=lambda x: x["amount"], reverse=True)
             total = sum((_d(i["amount"]) for i in items), ZERO)

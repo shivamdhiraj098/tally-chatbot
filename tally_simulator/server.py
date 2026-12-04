@@ -250,7 +250,9 @@ def _render_vouchers_xml(
             continue
 
         if guids_only:
-            parts.append(f"    <VOUCHER><GUID>{escape(v.guid)}</GUID></VOUCHER>")
+            parts.append(
+                f"    <VOUCHER><GUID>{escape(v.guid)}</GUID><DATE>{v.vdate.strftime('%Y%m%d')}</DATE></VOUCHER>"
+            )
             continue
 
         le_xml = []

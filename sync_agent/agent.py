@@ -42,6 +42,7 @@ from sync_agent.tally_xml import (
     build_vouchers_xml,
     parse_companies_xml,
     parse_masters_xml,
+    parse_voucher_guids_with_dates_xml,
     parse_voucher_guids_xml,
     parse_vouchers_xml,
 )
@@ -62,6 +63,25 @@ def _date_chunks(start_date: date, end_date: date, chunk_days: int = 7) -> list[
         ranges.append((cur, chunk_end))
         cur = chunk_end + timedelta(days=1)
     return ranges
+
+
+def _merge_dates_to_windows(dates: list[date], max_span_days: int = 7) -> list[tuple[date, date]]:
+    """Collapse a set of missing voucher dates into minimal <=7-day contiguous fetch windows."""
+    unique = sorted(set(dates))
+    if not unique:
+        return []
+    windows: list[tuple[date, date]] = []
+    win_start = unique[0]
+    win_end = unique[0]
+    for d in unique[1:]:
+        if (d - win_start).days < max_span_days:
+            win_end = d
+        else:
+            windows.append((win_start, win_end))
+            win_start = d
+            win_end = d
+    windows.append((win_start, win_end))
+    return windows
 
 
 class TallySyncAgent:
@@ -120,23 +140,40 @@ class TallySyncAgent:
 
         return active_endpoints, companies_by_guid
 
-    def _sync_single_company(self, endpoint: str, comp: CompanySyncMeta) -> dict:
-        stats = {"company": comp.name, "masters_synced": 0, "vouchers_synced": 0, "reconciled_deleted": 0}
+    def _sync_single_company(
+        self, endpoint: str, comp: CompanySyncMeta, force_full: bool = False
+    ) -> dict:
+        stats = {
+            "company": comp.name,
+            "masters_synced": 0,
+            "vouchers_synced": 0,
+            "reconciled_deleted": 0,
+            "reconciled_healed": 0,
+        }
         cloud_state = self.cloud.get_company_state(comp.guid)
         cloud_mst_id = cloud_state.last_mst_alter_id if cloud_state else 0
         cloud_vch_id = cloud_state.last_vch_alter_id if cloud_state else 0
         is_first_sync = cloud_state is None
 
-        # 1. Masters sync (only if first sync or Tally's ALTMSTID advanced)
-        need_masters = is_first_sync or comp.last_mst_alter_id > cloud_mst_id or comp.last_mst_alter_id == 0
+        fy_start_default, fy_end_default = get_indian_fy()
+        sync_start = comp.books_from or comp.starting_from or fy_start_default
+        sync_end = max(date.today(), fy_end_default)
+
+        # 1. Masters sync (first sync, forced full resync, or Tally's ALTMSTID advanced)
+        need_masters = (
+            force_full
+            or is_first_sync
+            or comp.last_mst_alter_id > cloud_mst_id
+            or comp.last_mst_alter_id == 0
+        )
         if need_masters:
-            # On full/first sync fetch all masters (min_alter_id=0) so hierarchy & stock snapshot are complete
-            min_mst = 0 if (is_first_sync or comp.last_mst_alter_id == 0) else cloud_mst_id
+            min_mst = 0 if (force_full or is_first_sync or comp.last_mst_alter_id == 0) else cloud_mst_id
             logger.info(
-                "Syncing masters for '%s' (cloud_mst=%d -> tally_mst=%d)...",
+                "Syncing masters for '%s' (cloud_mst=%d -> tally_mst=%d, full=%s)...",
                 comp.name,
                 cloud_mst_id,
                 comp.last_mst_alter_id,
+                min_mst == 0,
             )
             mst_xml = self._query_tally(
                 endpoint,
@@ -148,23 +185,26 @@ class TallySyncAgent:
             stats["masters_synced"] = ack.processed
             logger.info("Synced %d masters for '%s'.", ack.processed, comp.name)
 
-        # 2. Vouchers sync (Chunked Initial Sync vs Fast ALTERID Delta Sync)
-        need_vouchers = is_first_sync or comp.last_vch_alter_id > cloud_vch_id
+        # 2. Vouchers sync (Chunked Initial/Full Sync vs Explicit-FY ALTERID Delta Sync)
+        need_vouchers = force_full or is_first_sync or cloud_vch_id == 0 or comp.last_vch_alter_id > cloud_vch_id
         if need_vouchers:
-            if is_first_sync or cloud_vch_id == 0:
-                start_dt = comp.books_from or comp.starting_from or get_indian_fy()[0]
-                end_dt = date.today()
-                chunks = _date_chunks(start_dt, end_dt, chunk_days=7)
+            if force_full or is_first_sync or cloud_vch_id == 0:
+                today_dt = date.today()
+                chunks = _date_chunks(sync_start, min(today_dt, sync_end), chunk_days=7)
+                if sync_end > today_dt:
+                    # Single lightweight tail chunk for any post/future-dated vouchers in current FY
+                    chunks.append((today_dt + timedelta(days=1), sync_end))
                 logger.info(
-                    "Initial chunked voucher sync for '%s': %s to %s (%d weekly chunks)...",
+                    "%s chunked voucher sync for '%s': %s to %s (%d chunks)...",
+                    "Full" if force_full else "Initial",
                     comp.name,
-                    start_dt,
-                    end_dt,
+                    sync_start,
+                    sync_end,
                     len(chunks),
                 )
                 for idx_chunk, (c_start, c_end) in enumerate(chunks):
                     if idx_chunk > 0 and self.config.inter_chunk_delay_seconds > 0:
-                        # Polite pause so TallyPrime never lags for employees during large initial sync
+                        # Polite pause so TallyPrime never lags for employees during chunked sync
                         time.sleep(self.config.inter_chunk_delay_seconds)
                     vch_xml = self._query_tally(
                         endpoint,
@@ -174,34 +214,46 @@ class TallySyncAgent:
                     vouchers = parse_vouchers_xml(vch_xml)
                     if not vouchers:
                         continue
+                    # CRITICAL: advance_checkpoint=False on intermediate chunks so an interruption
+                    # NEVER skips remaining weeks on retry!
                     stats["vouchers_synced"] += self._push_voucher_batches(
                         comp.guid,
                         vouchers,
                         endpoint,
                         chunk_label=f"{c_start.strftime('%Y-%m')}",
                         target_max_alter=0,
+                        advance_checkpoint=False,
                     )
-                # Ensure company checkpoint advances to Tally's reported ALTVCHID
+                # ONLY advance company checkpoint AFTER every chunk has succeeded!
                 if comp.last_vch_alter_id > 0:
                     self.cloud.push_vouchers(
                         VouchersSyncRequest(
                             company_guid=comp.guid,
                             vouchers=[],
                             max_vch_alter_id=comp.last_vch_alter_id,
-                            chunk_label="initial-checkpoint",
+                            chunk_label="full-checkpoint" if force_full else "initial-checkpoint",
                             source_host=endpoint,
+                            advance_checkpoint=True,
                         )
                     )
             else:
                 logger.info(
-                    "Incremental delta voucher sync for '%s' (ALTERID %d -> %d)...",
+                    "Incremental delta voucher sync for '%s' (%s..%s, ALTERID %d -> %d)...",
                     comp.name,
+                    sync_start,
+                    sync_end,
                     cloud_vch_id,
                     comp.last_vch_alter_id,
                 )
+                # Always pass explicit full-FY dates so Tally's active UI period never hides backdated edits!
                 vch_xml = self._query_tally(
                     endpoint,
-                    build_vouchers_xml(comp.name, min_alter_id=cloud_vch_id),
+                    build_vouchers_xml(
+                        comp.name,
+                        from_date=sync_start,
+                        to_date=sync_end,
+                        min_alter_id=cloud_vch_id,
+                    ),
                     timeout=self.config.tally_fetch_timeout_seconds,
                 )
                 vouchers = parse_vouchers_xml(vch_xml)
@@ -211,42 +263,89 @@ class TallySyncAgent:
                     endpoint,
                     chunk_label="delta",
                     target_max_alter=comp.last_vch_alter_id,
+                    advance_checkpoint=True,
                 )
                 logger.info("Synced %d delta vouchers for '%s'.", stats["vouchers_synced"], comp.name)
         else:
             logger.debug("Company '%s' is up to date (ALTVCHID=%d).", comp.name, cloud_vch_id)
 
-        # 3. Periodic Deletion Reconciliation (catches hard-deleted vouchers in Tally)
+        # 3. Periodic Deletion & Missing-Voucher Self-Healing Reconciliation
         last_rec = self._last_reconcile_at.get(comp.guid)
         now = datetime.now()
         due_reconcile = (
-            last_rec is None
+            force_full
+            or last_rec is None
             or (now - last_rec).total_seconds() >= self.config.reconcile_interval_minutes * 60
         )
         if due_reconcile:
-            fy_start, _ = get_indian_fy()
-            today = date.today()
             try:
                 guids_xml = self._query_tally(
                     endpoint,
-                    build_voucher_guids_xml(comp.name, from_date=fy_start, to_date=today),
+                    build_voucher_guids_xml(comp.name, from_date=sync_start, to_date=sync_end),
                     timeout=self.config.tally_fetch_timeout_seconds,
                 )
-                active_guids = parse_voucher_guids_xml(guids_xml)
+                guid_date_map = parse_voucher_guids_with_dates_xml(guids_xml)
+                active_guids = list(guid_date_map.keys())
                 ack = self.cloud.push_reconcile(
                     ReconcileVouchersRequest(
                         company_guid=comp.guid,
                         active_guids=active_guids,
-                        from_date=fy_start,
-                        to_date=today,
+                        from_date=sync_start,
+                        to_date=sync_end,
                     )
                 )
                 stats["reconciled_deleted"] = ack.deleted
-                self._last_reconcile_at[comp.guid] = now
                 if ack.deleted > 0:
                     logger.info(
                         "Reconciled '%s': marked %d deleted vouchers.", comp.name, ack.deleted
                     )
+
+                # Self-heal ANY voucher present in Tally but missing from Cloud DB!
+                if ack.missing_guids:
+                    missing_set = set(ack.missing_guids)
+                    missing_dates = [
+                        guid_date_map[g] for g in missing_set if guid_date_map.get(g) is not None
+                    ]
+                    heal_windows = (
+                        _merge_dates_to_windows(missing_dates, max_span_days=7)
+                        if missing_dates
+                        else _date_chunks(sync_start, sync_end, chunk_days=7)
+                    )
+                    logger.info(
+                        "Reconcile detected %d missing vouchers for '%s'; self-healing across %d window(s)...",
+                        len(missing_set),
+                        comp.name,
+                        len(heal_windows),
+                    )
+                    healed = 0
+                    for w_idx, (w_start, w_end) in enumerate(heal_windows):
+                        if w_idx > 0 and self.config.inter_chunk_delay_seconds > 0:
+                            time.sleep(self.config.inter_chunk_delay_seconds)
+                        heal_xml = self._query_tally(
+                            endpoint,
+                            build_vouchers_xml(comp.name, from_date=w_start, to_date=w_end),
+                            timeout=self.config.tally_fetch_timeout_seconds,
+                        )
+                        fetched = parse_vouchers_xml(heal_xml)
+                        to_upload = [v for v in fetched if v.guid in missing_set]
+                        if to_upload:
+                            healed += self._push_voucher_batches(
+                                comp.guid,
+                                to_upload,
+                                endpoint,
+                                chunk_label="reconcile-heal",
+                                target_max_alter=0,
+                                advance_checkpoint=False,
+                            )
+                    stats["reconciled_healed"] = healed
+                    logger.info(
+                        "Reconcile self-healed %d/%d missing vouchers for '%s'.",
+                        healed,
+                        len(missing_set),
+                        comp.name,
+                    )
+
+                self._last_reconcile_at[comp.guid] = now
             except Exception as exc:
                 logger.warning("Reconciliation skipped for '%s': %s", comp.name, exc)
 
@@ -259,6 +358,7 @@ class TallySyncAgent:
         endpoint: str,
         chunk_label: str,
         target_max_alter: int,
+        advance_checkpoint: bool = True,
     ) -> int:
         total = 0
         bs = max(1, self.config.batch_size)
@@ -270,6 +370,7 @@ class TallySyncAgent:
                     max_vch_alter_id=target_max_alter,
                     chunk_label=chunk_label,
                     source_host=endpoint,
+                    advance_checkpoint=advance_checkpoint,
                 )
             )
             return 0
@@ -287,13 +388,14 @@ class TallySyncAgent:
                     max_vch_alter_id=batch_max_alter,
                     chunk_label=chunk_label,
                     source_host=endpoint,
+                    advance_checkpoint=(advance_checkpoint and is_last),
                 )
             )
             total += ack.processed
         return total
 
-    def run_cycle(self) -> dict:
-        """Execute one full discovery + smart incremental sync cycle."""
+    def run_cycle(self, force_full: bool = False) -> dict:
+        """Execute one full discovery + smart incremental (or forced full) sync cycle."""
         active_endpoints, companies_by_guid = self.discover_companies()
         tally_online = len(active_endpoints) > 0
         loaded_names = [meta.name for _, meta in companies_by_guid.values()]
@@ -322,7 +424,7 @@ class TallySyncAgent:
         results = []
         for guid, (ep, comp) in companies_by_guid.items():
             try:
-                res = self._sync_single_company(ep, comp)
+                res = self._sync_single_company(ep, comp, force_full=force_full)
                 results.append(res)
             except Exception as exc:
                 logger.error("Failed syncing company '%s' from %s: %s", comp.name, ep, exc)
@@ -411,6 +513,11 @@ def main() -> None:
     parser.add_argument("--config", type=str, default=None, help="Path to agent_config.yaml")
     parser.add_argument("--once", action="store_true", help="Run a single sync cycle and exit")
     parser.add_argument(
+        "--full-resync",
+        action="store_true",
+        help="Read-only full refresh of all masters, FY vouchers, and reconciliation, then exit",
+    )
+    parser.add_argument(
         "--verify-only",
         action="store_true",
         help="Read-only diagnostic: test Tally LAN & Cloud connectivity without syncing any data",
@@ -423,6 +530,12 @@ def main() -> None:
         try:
             code = agent.verify_only()
             raise SystemExit(code)
+        finally:
+            agent.close()
+    elif args.full_resync:
+        try:
+            summary = agent.run_cycle(force_full=True)
+            logger.info("Full read-only resync completed: %s", summary)
         finally:
             agent.close()
     elif args.once:

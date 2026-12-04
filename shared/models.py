@@ -151,6 +151,7 @@ class VouchersSyncRequest(BaseModel):
     max_vch_alter_id: int = 0
     chunk_label: Optional[str] = None
     source_host: Optional[str] = None
+    advance_checkpoint: bool = True
 
 
 class ReconcileVouchersRequest(BaseModel):
@@ -183,6 +184,7 @@ class SyncAckResponse(BaseModel):
     company_guid: str
     processed: int = 0
     deleted: int = 0
+    missing_guids: list[str] = Field(default_factory=list)
     last_mst_alter_id: int = 0
     last_vch_alter_id: int = 0
     message: str = ""

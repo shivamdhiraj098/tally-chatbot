@@ -169,6 +169,11 @@ async def lifespan(app: FastAPI):
             await bot_app.shutdown()
 
 
+class AskRequest(BaseModel):
+    question: str
+    session_id: str = "api-default"
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Tally AI Cloud Sync & Financial Query API",
@@ -308,16 +313,20 @@ def create_app() -> FastAPI:
         with get_db_session() as session:
             repo = TallyRepository(session)
             try:
-                company, deleted = repo.reconcile_vouchers(payload)
+                company, deleted, missing_guids = repo.reconcile_vouchers(payload)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
             return SyncAckResponse(
                 company_guid=company.guid,
                 processed=len(payload.active_guids),
                 deleted=deleted,
+                missing_guids=missing_guids,
                 last_mst_alter_id=company.last_mst_alter_id,
                 last_vch_alter_id=company.last_vch_alter_id,
-                message=f"Reconciled {company.name}: marked {deleted} deleted",
+                message=(
+                    f"Reconciled {company.name}: marked {deleted} deleted, "
+                    f"detected {len(missing_guids)} missing"
+                ),
             )
 
     @app.post(
@@ -337,10 +346,6 @@ def create_app() -> FastAPI:
     def list_companies():
         with get_db_session() as session:
             return TallyAccountingEngine(session).list_companies()
-
-    class AskRequest(BaseModel):
-        question: str
-        session_id: str = "api-default"
 
     @app.post("/api/v1/ask", dependencies=[Depends(verify_sync_api_key)])
     def ask_question(body: AskRequest):

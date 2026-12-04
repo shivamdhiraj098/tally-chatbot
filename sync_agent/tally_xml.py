@@ -267,7 +267,7 @@ def build_vouchers_xml(
           <COLLECTION NAME="VouchersSync" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
             {filter_ref}
-            <FETCH>GUID, MASTERID, ALTERID, DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ISPOSTDATED, ALLLEDGERENTRIES.*, LEDGERENTRIES.*, ALLINVENTORYENTRIES.*, INVENTORYENTRIES.*</FETCH>
+            <FETCH>GUID, MASTERID, ALTERID, DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ISPOSTDATED, ALLLEDGERENTRIES.*, LEDGERENTRIES.*, ALLINVENTORYENTRIES.*</FETCH>
           </COLLECTION>{filter_block}
         </TDLMESSAGE>
       </TDL>
@@ -306,7 +306,7 @@ def build_voucher_guids_xml(
         <TDLMESSAGE>
           <COLLECTION NAME="VoucherGuidsSync" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
-            <NATIVEMETHOD>GUID</NATIVEMETHOD>
+            <NATIVEMETHOD>GUID, DATE</NATIVEMETHOD>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -560,8 +560,19 @@ def parse_vouchers_xml(raw_xml: str) -> list[VoucherPayload]:
         is_optional = _bool(elem, "ISOPTIONAL", False)
         is_postdated = _bool(elem, "ISPOSTDATED", False)
 
+        # Inventory elements: ALWAYS prefer ALLINVENTORYENTRIES.LIST if present so we NEVER
+        # double-count when Tally exports both ALLINVENTORYENTRIES.LIST and INVENTORYENTRIES.LIST!
+        all_inv_elems = elem.findall("ALLINVENTORYENTRIES.LIST")
+        if all_inv_elems:
+            inv_elems_with_tag = [("ALLINVENTORYENTRIES.LIST", el) for el in all_inv_elems]
+        else:
+            inv_elems_with_tag = []
+            for inv_tag in ("INVENTORYENTRIES.LIST", "INVENTORYENTRIESIN.LIST", "INVENTORYENTRIESOUT.LIST"):
+                for inv_el in elem.findall(inv_tag):
+                    inv_elems_with_tag.append((inv_tag, inv_el))
+
         # Ledger entries: Prefer ALLLEDGERENTRIES.LIST if present; else combine
-        # LEDGERENTRIES.LIST + ALLINVENTORYENTRIES.LIST/ACCOUNTINGALLOCATIONS.LIST (Invoice Mode)
+        # LEDGERENTRIES.LIST + deduplicated inventory ACCOUNTINGALLOCATIONS.LIST (Invoice Mode)
         ledger_entries: list[VoucherLedgerEntryPayload] = []
         all_le_elems = elem.findall("ALLLEDGERENTRIES.LIST")
         if all_le_elems:
@@ -575,51 +586,47 @@ def parse_vouchers_xml(raw_xml: str) -> list[VoucherPayload]:
                 if parsed:
                     ledger_entries.append(parsed)
             # In Invoice-mode XML, Sales/Purchase ledgers live inside inventory accounting allocations
-            for inv_tag in ("ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST",
-                            "INVENTORYENTRIESIN.LIST", "INVENTORYENTRIESOUT.LIST"):
-                for inv_el in elem.findall(inv_tag):
-                    for acc_el in inv_el.findall("ACCOUNTINGALLOCATIONS.LIST"):
-                        parsed = _parse_ledger_entry_elem(acc_el)
-                        if parsed:
-                            ledger_entries.append(parsed)
+            for _inv_tag, inv_el in inv_elems_with_tag:
+                for acc_el in inv_el.findall("ACCOUNTINGALLOCATIONS.LIST"):
+                    parsed = _parse_ledger_entry_elem(acc_el)
+                    if parsed:
+                        ledger_entries.append(parsed)
 
-        # Inventory entries
+        # Inventory entries (deduplicated — never parses both ALLINVENTORYENTRIES & INVENTORYENTRIES)
         inventory_entries: list[VoucherInventoryEntryPayload] = []
-        for inv_tag in ("ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST",
-                        "INVENTORYENTRIESIN.LIST", "INVENTORYENTRIESOUT.LIST"):
-            for inv_el in elem.findall(inv_tag):
-                item_name = _text(inv_el, "STOCKITEMNAME")
-                if not item_name:
-                    continue
-                qty_text = _text(inv_el, "BILLEDQTY") or _text(inv_el, "ACTUALQTY") or "0"
-                qty = abs(to_decimal(qty_text))
-                # Extract unit suffix if present (e.g. "25 Nos" -> "Nos")
-                unit_match = re.search(r"[A-Za-z][A-Za-z0-9./-]*$", qty_text.strip())
-                unit = unit_match.group(0) if unit_match else None
+        for inv_tag, inv_el in inv_elems_with_tag:
+            item_name = _text(inv_el, "STOCKITEMNAME")
+            if not item_name:
+                continue
+            qty_text = _text(inv_el, "BILLEDQTY") or _text(inv_el, "ACTUALQTY") or "0"
+            qty = abs(to_decimal(qty_text))
+            # Extract unit suffix if present (e.g. "25 Nos" -> "Nos")
+            unit_match = re.search(r"[A-Za-z][A-Za-z0-9./-]*$", qty_text.strip())
+            unit = unit_match.group(0) if unit_match else None
 
-                is_inward = _bool(inv_el, "ISDEEMEDPOSITIVE", False)
-                if inv_tag == "INVENTORYENTRIESIN.LIST":
-                    is_inward = True
-                elif inv_tag == "INVENTORYENTRIESOUT.LIST":
-                    is_inward = False
+            is_inward = _bool(inv_el, "ISDEEMEDPOSITIVE", False)
+            if inv_tag == "INVENTORYENTRIESIN.LIST":
+                is_inward = True
+            elif inv_tag == "INVENTORYENTRIESOUT.LIST":
+                is_inward = False
 
-                batch_el = inv_el.find("BATCHALLOCATIONS.LIST")
-                godown = _text(batch_el, "GODOWNNAME") or _text(inv_el, "GODOWNNAME")
-                batch_name = _text(batch_el, "BATCHNAME")
+            batch_el = inv_el.find("BATCHALLOCATIONS.LIST")
+            godown = _text(batch_el, "GODOWNNAME") or _text(inv_el, "GODOWNNAME")
+            batch_name = _text(batch_el, "BATCHNAME")
 
-                inventory_entries.append(
-                    VoucherInventoryEntryPayload(
-                        stock_item_name=item_name,
-                        godown_name=godown,
-                        batch_name=batch_name,
-                        is_inward=is_inward,
-                        quantity=qty,
-                        unit=unit,
-                        rate=abs(to_decimal(_text(inv_el, "RATE"))),
-                        amount=abs(to_decimal(_text(inv_el, "AMOUNT"))),
-                        discount_pct=abs(to_decimal(_text(inv_el, "DISCOUNT"))),
-                    )
+            inventory_entries.append(
+                VoucherInventoryEntryPayload(
+                    stock_item_name=item_name,
+                    godown_name=godown,
+                    batch_name=batch_name,
+                    is_inward=is_inward,
+                    quantity=qty,
+                    unit=unit,
+                    rate=abs(to_decimal(_text(inv_el, "RATE"))),
+                    amount=abs(to_decimal(_text(inv_el, "AMOUNT"))),
+                    discount_pct=abs(to_decimal(_text(inv_el, "DISCOUNT"))),
                 )
+            )
 
         vouchers.append(
             VoucherPayload(
@@ -644,13 +651,18 @@ def parse_vouchers_xml(raw_xml: str) -> list[VoucherPayload]:
 
 
 def parse_voucher_guids_xml(raw_xml: str) -> list[str]:
+    return list(parse_voucher_guids_with_dates_xml(raw_xml).keys())
+
+
+def parse_voucher_guids_with_dates_xml(raw_xml: str) -> dict[str, Optional[date]]:
+    """Parse active Voucher GUIDs and their voucher dates (for fast targeted self-healing)."""
     cleaned = sanitize_tally_xml(raw_xml)
     if not cleaned:
-        return []
+        return {}
     root = ET.fromstring(cleaned)
-    guids: list[str] = []
+    result: dict[str, Optional[date]] = {}
     for elem in root.iter("VOUCHER"):
         g = _text(elem, "GUID") or _text(elem, "REMOTEID")
         if g:
-            guids.append(g)
-    return guids
+            result[g] = parse_tally_date(_text(elem, "DATE"))
+    return result

@@ -74,6 +74,19 @@ def main() -> None:
         encoding="utf-8",
     )
 
+    # Create 1-click safe full read-only resync script (ideal for lunch/after-hours exact refresh)
+    (RELEASE_DIR / "3_SAFE_FULL_RESYNC_ONCE.bat").write_text(
+        "@echo off\n"
+        "echo ============================================================\n"
+        "echo   Running SAFE READ-ONLY Full Refresh to Cloud DB...\n"
+        "echo   (100%% Read-Only Export XML; never modifies TallyPrime)\n"
+        "echo ============================================================\n"
+        "\"%~dp0TallyReadOnlySyncAgent.exe\" --config \"%~dp0agent_config.yaml\" --full-resync\n"
+        "echo.\n"
+        "pause\n",
+        encoding="utf-8",
+    )
+
     # Plain-English office setup checklist for owner / accountant
     (RELEASE_DIR / "OFFICE_SETUP_CHECKLIST.txt").write_text(
         "====================================================================\n"

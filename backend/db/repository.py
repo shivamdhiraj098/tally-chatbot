@@ -100,7 +100,15 @@ STANDARD_BASE_VOUCHER_TYPES = {
     "receipt note",
     "stock journal",
     "memo",
+    "memorandum",
     "reversing journal",
+    "rejections in",
+    "rejections out",
+    "material in",
+    "material out",
+    "physical stock",
+    "job work in order",
+    "job work out order",
 }
 
 
@@ -251,12 +259,15 @@ class TallyRepository:
 
         self.session.flush()
 
-        # 2. Ledgers
-        existing_ledgers = {
-            l.name_lower: l
-            for l in self.session.execute(
+        # 2. Ledgers (match by Tally GUID first so renamed ledgers never split balances!)
+        all_existing_ledgers = list(
+            self.session.execute(
                 select(Ledger).where(Ledger.company_id == company.id)
             ).scalars()
+        )
+        existing_ledgers: dict[str, Ledger] = {l.name_lower: l for l in all_existing_ledgers}
+        existing_ledgers_by_guid: dict[str, Ledger] = {
+            l.guid: l for l in all_existing_ledgers if l.guid
         }
         for ldg in payload.ledgers:
             name = _clean_name(ldg.name)
@@ -264,7 +275,12 @@ class TallyRepository:
                 continue
             key = name.lower()
             parent = _clean_name(ldg.parent_name) or None
-            obj = existing_ledgers.get(key)
+            obj = (
+                existing_ledgers_by_guid.get(ldg.guid)
+                if ldg.guid
+                else None
+            ) or existing_ledgers.get(key)
+
             if obj is None:
                 obj = Ledger(
                     company_id=company.id,
@@ -286,9 +302,34 @@ class TallyRepository:
                 )
                 self.session.add(obj)
                 existing_ledgers[key] = obj
+                if ldg.guid:
+                    existing_ledgers_by_guid[ldg.guid] = obj
             else:
+                # If renamed in Tally (matched via GUID), merge any auto-stub ledger occupying `key`
+                if obj.name_lower != key:
+                    old_key = obj.name_lower
+                    clash = existing_ledgers.get(key)
+                    if clash is not None and clash.id != obj.id and not clash.guid:
+                        # Reassign stub entries to the canonical master ledger before removing stub
+                        for vle_row in self.session.execute(
+                            select(VoucherLedgerEntry).where(VoucherLedgerEntry.ledger_id == clash.id)
+                        ).scalars():
+                            vle_row.ledger_id = obj.id
+                            vle_row.ledger_name = name
+                        for ba_row in self.session.execute(
+                            select(BillAllocation).where(BillAllocation.ledger_id == clash.id)
+                        ).scalars():
+                            ba_row.ledger_id = obj.id
+                        self.session.delete(clash)
+                        self.session.flush()
+                    existing_ledgers.pop(old_key, None)
+                    obj.name_lower = key
+                    existing_ledgers[key] = obj
+
                 obj.name = name
                 obj.guid = ldg.guid or obj.guid
+                if obj.guid:
+                    existing_ledgers_by_guid[obj.guid] = obj
                 obj.parent_group_name = parent
                 obj.opening_balance = ldg.opening_balance
                 obj.credit_period_days = ldg.credit_period_days
@@ -795,7 +836,9 @@ class TallyRepository:
 
         self.session.flush()  # 2nd batched flush: inserts all entries & bills in bulk
 
-        company.last_vch_alter_id = max(company.last_vch_alter_id, max_alter_seen)
+        # Only advance last_vch_alter_id when checkpointing (prevents interrupted initial sync from skipping weeks!)
+        if payload.advance_checkpoint:
+            company.last_vch_alter_id = max(company.last_vch_alter_id, max_alter_seen)
         company.last_sync_at = _utcnow()
         if payload.source_host:
             company.source_host = payload.source_host
@@ -813,8 +856,8 @@ class TallyRepository:
         self.session.flush()
         return company, processed
 
-    def reconcile_vouchers(self, payload: ReconcileVouchersRequest) -> tuple[Company, int]:
-        """Mark vouchers deleted in Tally as soft-deleted in the cloud DB."""
+    def reconcile_vouchers(self, payload: ReconcileVouchersRequest) -> tuple[Company, int, list[str]]:
+        """Mark vouchers deleted in Tally as soft-deleted AND report Tally GUIDs missing from cloud DB."""
         company = self.get_company_by_guid(payload.company_guid)
         if company is None:
             raise ValueError(f"Unknown company_guid '{payload.company_guid}'.")
@@ -829,11 +872,17 @@ class TallyRepository:
         if payload.to_date is not None:
             stmt = stmt.where(Voucher.voucher_date <= payload.to_date)
 
+        db_active_guids: set[str] = set()
         deleted_count = 0
         for v in self.session.execute(stmt).scalars():
             if v.guid not in active_set:
                 v.is_deleted = True
                 deleted_count += 1
+            else:
+                db_active_guids.add(v.guid)
+
+        # Any active Tally GUID absent from our active DB rows MUST be fetched to self-heal!
+        missing_guids = sorted(active_set - db_active_guids)
 
         company.last_reconcile_at = _utcnow()
         self.session.add(
@@ -843,11 +892,11 @@ class TallyRepository:
                 records_processed=len(active_set),
                 records_deleted=deleted_count,
                 status="ok",
-                details=f"window={payload.from_date}..{payload.to_date}",
+                details=f"window={payload.from_date}..{payload.to_date}, missing={len(missing_guids)}",
             )
         )
         self.session.flush()
-        return company, deleted_count
+        return company, deleted_count, missing_guids
 
     def record_heartbeat(self, hb: AgentHeartbeatRequest) -> AgentHeartbeat:
         row = self.session.execute(
