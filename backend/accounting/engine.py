@@ -270,8 +270,16 @@ class TallyAccountingEngine:
 
     def _get_stock_values(
         self, company: Company, as_of_date: date
-    ) -> tuple[Decimal, Decimal]:
-        """Return (opening_stock_value, closing_stock_value) from StockSnapshot or StockItems."""
+    ) -> tuple[Decimal, Decimal, bool]:
+        """Return (opening_stock_value, closing_stock_value, use_stock_ledger).
+
+        Handles both TallyPrime accounting modes cleanly:
+        1. Integrated Accounts + Inventory (`use_stock_ledger=False`): uses StockSnapshot / StockItems.
+        2. Ledger-based / Accounts-Only Stock (`use_stock_ledger=True`): when a company maintains its
+           stock valuation in a `Stock-in-Hand` ledger whose opening balance differs from StockItems
+           (e.g., manual ₹5.20 Cr Stock-in-Hand ledger vs partial spare StockItems), keep the
+           `Stock-in-Hand` ledger in Balance Sheet Assets so Balance Sheet tallies to exact ₹0.00!
+        """
         snap = self.session.execute(
             select(StockSnapshot)
             .where(
@@ -282,16 +290,30 @@ class TallyAccountingEngine:
             .limit(1)
         ).scalar_one_or_none()
         if snap is not None:
-            return _d(snap.opening_stock_value), _d(snap.closing_stock_value)
+            item_open, item_close = _d(snap.opening_stock_value), _d(snap.closing_stock_value)
+        else:
+            row = self.session.execute(
+                select(
+                    func.coalesce(func.sum(StockItem.opening_value), 0),
+                    func.coalesce(func.sum(StockItem.closing_value), 0),
+                ).where(StockItem.company_id == company.id)
+            ).one()
+            item_open, item_close = _d(row[0]), _d(row[1])
 
-        # Fallback: sum from stock_items master
-        row = self.session.execute(
-            select(
-                func.coalesce(func.sum(StockItem.opening_value), 0),
-                func.coalesce(func.sum(StockItem.closing_value), 0),
-            ).where(StockItem.company_id == company.id)
-        ).one()
-        return _d(row[0]), _d(row[1])
+        stock_ledgers = list(
+            self.session.execute(
+                select(Ledger).where(
+                    Ledger.company_id == company.id,
+                    func.lower(Ledger.primary_group) == "stock-in-hand",
+                )
+            ).scalars()
+        )
+        # Tally convention: Asset Dr opening balance is negative, so invert sign for positive stock value
+        stock_ledger_opening = sum((-_d(l.opening_balance) for l in stock_ledgers), ZERO)
+        if abs(stock_ledger_opening) > ZERO and abs(stock_ledger_opening - item_open) > Decimal("1.00"):
+            return stock_ledger_opening, stock_ledger_opening, True
+
+        return item_open, item_close, False
 
     # ------------------------------------------------------------------
     # 1. Cash & Bank Balances (Single Company or Consolidated ALL)
@@ -509,7 +531,7 @@ class TallyAccountingEngine:
             details[k].sort(key=lambda x: abs(x["amount"]), reverse=True)
 
         # Stock valuation (only apply FY opening stock when starting at FY start)
-        opening_stock, closing_stock = self._get_stock_values(comp, end_dt)
+        opening_stock, closing_stock, _use_stock_ledger = self._get_stock_values(comp, end_dt)
         if start_dt > fy_start:
             # For mid-year sub-period P&L without historical stock snapshot at start_dt,
             # show stock figures transparently as informational if snapshot is FY-level
@@ -631,7 +653,7 @@ class TallyAccountingEngine:
             ).scalar_one()
         )
 
-        opening_stock, closing_stock = self._get_stock_values(comp, as_of)
+        opening_stock, closing_stock, use_stock_ledger = self._get_stock_values(comp, as_of)
 
         # Check if an explicit Stock-in-Hand ledger already holds opening stock
         stock_ledgers = [
@@ -646,8 +668,8 @@ class TallyAccountingEngine:
         liab_by_sub: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(lambda: ZERO))
 
         for ldg in bs_ledgers:
-            # Skip explicit stock-in-hand ledger when replacing with Closing Stock valuation
-            if (ldg.primary_group or "").lower() == "stock-in-hand" and closing_stock > ZERO:
+            # In Integrated Inventory mode only, replace Stock-in-Hand ledger with StockItems Closing Stock
+            if not use_stock_ledger and (ldg.primary_group or "").lower() == "stock-in-hand" and closing_stock > ZERO:
                 continue
 
             closing_signed = _d(ldg.opening_balance) + txn_map.get(ldg.id, ZERO)
@@ -666,8 +688,9 @@ class TallyAccountingEngine:
                 liab_by_top[top] += val
                 liab_by_sub[top][sub] += val
 
-        # Add Closing Stock under Current Assets
-        if closing_stock > ZERO:
+        # Add Closing Stock under Current Assets (only in Integrated Inventory mode;
+        # in Ledger-based Stock mode, the Stock-in-Hand ledger is already included above!)
+        if not use_stock_ledger and closing_stock > ZERO:
             assets_by_top["Current Assets"] += closing_stock
             assets_by_sub["Current Assets"]["Closing Stock"] += closing_stock
 
@@ -811,7 +834,7 @@ class TallyAccountingEngine:
                 total_cr += abs(closing)
 
         # Include Opening Stock in Trial Balance if not inside a Stock-in-Hand ledger
-        opening_stock, _ = self._get_stock_values(comp, end_dt)
+        opening_stock, _, _use_stock_ledger = self._get_stock_values(comp, end_dt)
         has_stock_ledger = any(
             (l.primary_group or "").lower() == "stock-in-hand" and abs(_d(l.opening_balance)) > ZERO
             for l in ledgers

@@ -233,6 +233,7 @@ class TallySyncAgent:
                     sync_end,
                     len(chunks),
                 )
+                seen_guids: set[str] = set()
                 for idx_chunk, (c_start, c_end) in enumerate(chunks):
                     if idx_chunk > 0 and self.config.inter_chunk_delay_seconds > 0:
                         # Polite pause so TallyPrime never lags for employees during chunked sync
@@ -242,9 +243,12 @@ class TallySyncAgent:
                         build_vouchers_xml(comp.name, from_date=c_start, to_date=c_end),
                         timeout=self.config.tally_fetch_timeout_seconds,
                     )
-                    vouchers = parse_vouchers_xml(vch_xml)
+                    vouchers = [
+                        v for v in parse_vouchers_xml(vch_xml) if v.guid not in seen_guids
+                    ]
                     if not vouchers:
                         continue
+                    seen_guids.update(v.guid for v in vouchers)
                     # CRITICAL: advance_checkpoint=False on intermediate chunks so an interruption
                     # NEVER skips remaining weeks on retry!
                     pushed = self._push_voucher_batches(

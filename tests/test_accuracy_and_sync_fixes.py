@@ -23,6 +23,7 @@ from shared.models import (
     CompanySyncMeta,
     LedgerPayload,
     MastersSyncRequest,
+    StockItemPayload,
     VoucherInventoryEntryPayload,
     VoucherLedgerEntryPayload,
     VoucherPayload,
@@ -130,6 +131,9 @@ def test_build_vouchers_xml_omits_redundant_inventoryentries_and_passes_readonly
     assert_readonly_tally_xml(xml_delta)
     assert "<SVFROMDATE>20260401</SVFROMDATE>" in xml_delta
     assert "<SVTODATE>20270331</SVTODATE>" in xml_delta
+    assert "FromDateFilter" in xml_delta
+    assert "ToDateFilter" in xml_delta
+    assert "ChangedVouchersFilter" in xml_delta
     assert "ALLINVENTORYENTRIES.*" in xml_delta
     assert ", INVENTORYENTRIES.*" not in xml_delta
 
@@ -139,6 +143,8 @@ def test_build_vouchers_xml_omits_redundant_inventoryentries_and_passes_readonly
         to_date=date(2027, 3, 31),
     )
     assert_readonly_tally_xml(xml_guids)
+    assert "GuidFromDateFilter" in xml_guids
+    assert "GuidToDateFilter" in xml_guids
     assert "<NATIVEMETHOD>GUID, DATE</NATIVEMETHOD>" in xml_guids
 
     parsed = parse_voucher_guids_with_dates_xml(
@@ -369,6 +375,91 @@ def test_query_tally_retries_transient_winerror_10054(monkeypatch):
         assert calls["n"] == 2
     finally:
         agent.close()
+
+
+def test_balance_sheet_tallies_to_zero_with_manual_stock_in_hand_ledger_and_partial_stock_items():
+    """Reproduces Kushal Agro's exact setup: ₹5.20 Cr Stock-in-Hand ledger + partial ₹3.27L StockItems."""
+    engine = build_engine("sqlite:///:memory:")
+    init_db(engine)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    with Session() as session:
+        repo = TallyRepository(session)
+        meta = CompanySyncMeta(guid="comp-stock-mode", name="Kushal Agro Test", books_from=date(2026, 4, 1))
+        repo.sync_masters(
+            MastersSyncRequest(
+                company=meta,
+                ledgers=[
+                    LedgerPayload(
+                        guid="ldg-cap",
+                        name="Capital Account",
+                        parent_name="Capital Account",
+                        opening_balance=Decimal("52954308.00"),  # Cr
+                    ),
+                    LedgerPayload(
+                        guid="ldg-cash",
+                        name="Cash",
+                        parent_name="Cash-in-Hand",
+                        opening_balance=Decimal("-1000000.00"),  # Dr ₹10L
+                    ),
+                    LedgerPayload(
+                        guid="ldg-stock",
+                        name="Taxpaid Goods Stock",
+                        parent_name="Stock-in-Hand",
+                        opening_balance=Decimal("-51954308.00"),  # Dr ₹5,19,54,308.00
+                    ),
+                    LedgerPayload(
+                        guid="ldg-sales",
+                        name="Sales Account",
+                        parent_name="Sales Accounts",
+                        opening_balance=Decimal("0.00"),
+                    ),
+                ],
+                stock_items=[
+                    StockItemPayload(
+                        guid="si-1",
+                        name="PLOUGH",
+                        parent_name="Primary",
+                        base_unit="PCS",
+                        opening_qty=Decimal("6"),
+                        opening_value=Decimal("279890.48"),
+                        closing_qty=Decimal("8"),
+                        closing_value=Decimal("326890.48"),
+                    )
+                ],
+                is_full_sync=True,
+            )
+        )
+        repo.sync_vouchers(
+            VouchersSyncRequest(
+                company_guid="comp-stock-mode",
+                vouchers=[
+                    VoucherPayload(
+                        guid="v-1",
+                        alter_id=10,
+                        voucher_date=date(2026, 6, 1),
+                        voucher_type="Sales",
+                        ledger_entries=[
+                            VoucherLedgerEntryPayload(ledger_name="Cash", amount=Decimal("-500000.00")),
+                            VoucherLedgerEntryPayload(ledger_name="Sales Account", amount=Decimal("500000.00")),
+                        ],
+                    )
+                ],
+                max_vch_alter_id=10,
+            )
+        )
+        session.commit()
+
+        eng = TallyAccountingEngine(session)
+        tb = eng.get_trial_balance("Kushal Agro Test", to_date=date(2026, 12, 4))
+        assert tb["is_balanced"] is True
+        assert tb["difference"] == 0.0
+
+        bs = eng.get_balance_sheet("Kushal Agro Test", as_of_date=date(2026, 12, 4))
+        assert bs["balance_check"]["is_tallied"] is True, f"BS diff: {bs['balance_check']}"
+        assert bs["balance_check"]["difference"] == 0.0
+        # Total assets = ₹5,19,54,308 stock + ₹15,00,000 cash = ₹5,34,54,308
+        assert bs["assets"]["total"] == pytest.approx(53454308.0)
 
 
 def test_reconcile_self_heals_missing_vouchers_end_to_end(tmp_path):
