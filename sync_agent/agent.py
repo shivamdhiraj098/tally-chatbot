@@ -88,9 +88,15 @@ class TallySyncAgent:
     def __init__(self, config: AgentConfig):
         self.config = config
         self.cloud = CloudSyncClient(config)
+        # Disable HTTP keep-alive for TallyPrime localhost:9000 — Tally drops idle TCP sockets
+        # abruptly, which otherwise triggers [WinError 10054] when reusing a pooled socket.
         self._tally_client = httpx.Client(
             timeout=config.tally_fetch_timeout_seconds,
-            headers={"Content-Type": "application/xml; charset=utf-8"},
+            headers={
+                "Content-Type": "application/xml; charset=utf-8",
+                "Connection": "close",
+            },
+            limits=httpx.Limits(max_keepalive_connections=0),
         )
         self._last_reconcile_at: dict[str, datetime] = {}
 
@@ -98,16 +104,39 @@ class TallySyncAgent:
         self._tally_client.close()
         self.cloud.close()
 
-    def _query_tally(self, endpoint: str, xml_body: str, timeout: float) -> str:
+    def _query_tally(
+        self, endpoint: str, xml_body: str, timeout: float, retries: int = 3
+    ) -> str:
         # HARD SAFETY GATE: Refuse to transmit anything other than read-only Tally Export XML
         assert_readonly_tally_xml(xml_body)
-        resp = self._tally_client.post(
-            endpoint,
-            content=xml_body.encode("utf-8"),
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        return resp.text
+        payload = xml_body.encode("utf-8")
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                resp = self._tally_client.post(
+                    endpoint,
+                    content=payload,
+                    timeout=timeout,
+                )
+                resp.raise_for_status()
+                return resp.text
+            except (httpx.RequestError, OSError) as exc:
+                last_exc = exc
+                if attempt < retries:
+                    wait_s = min(1.5 * attempt, 5.0)
+                    logger.warning(
+                        "Tally query to %s failed (attempt %d/%d: %s); retrying in %.1fs...",
+                        endpoint,
+                        attempt,
+                        retries,
+                        exc,
+                        wait_s,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def discover_companies(self) -> tuple[list[str], dict[str, tuple[str, CompanySyncMeta]]]:
         """Probe all configured LAN TallyPrime endpoints.
@@ -122,7 +151,9 @@ class TallySyncAgent:
 
         for ep in self.config.tally_endpoints:
             try:
-                raw = self._query_tally(ep, ping_xml, timeout=self.config.tally_probe_timeout_seconds)
+                raw = self._query_tally(
+                    ep, ping_xml, timeout=self.config.tally_probe_timeout_seconds, retries=1
+                )
                 comps = parse_companies_xml(raw, source_host=ep)
                 active_endpoints.append(ep)
                 for c in comps:

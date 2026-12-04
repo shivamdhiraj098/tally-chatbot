@@ -338,6 +338,39 @@ def test_merge_dates_to_windows_groups_compactly():
     ]
 
 
+def test_query_tally_retries_transient_winerror_10054(monkeypatch):
+    """TallyPrime dropping an idle socket (WinError 10054 / ConnectionResetError) must retry cleanly."""
+    cfg = AgentConfig(tally_endpoints=["http://127.0.0.1:9000"])
+    agent = TallySyncAgent(cfg)
+    calls = {"n": 0}
+
+    class _FakeResp:
+        text = "<ENVELOPE><OK/></ENVELOPE>"
+
+        def raise_for_status(self):
+            return None
+
+    def _flaky_post(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host")
+        return _FakeResp()
+
+    monkeypatch.setattr(agent._tally_client, "post", _flaky_post)
+    monkeypatch.setattr("sync_agent.agent.time.sleep", lambda _s: None)
+    try:
+        out = agent._query_tally(
+            "http://127.0.0.1:9000",
+            build_vouchers_xml("Demo Co", from_date=date(2026, 4, 1), to_date=date(2026, 4, 7)),
+            timeout=10.0,
+            retries=3,
+        )
+        assert out == "<ENVELOPE><OK/></ENVELOPE>"
+        assert calls["n"] == 2
+    finally:
+        agent.close()
+
+
 def test_reconcile_self_heals_missing_vouchers_end_to_end(tmp_path):
     """Simulate missing vouchers in Cloud DB (from an earlier skipped chunk) -> reconcile auto-heals them!"""
     db_file = tmp_path / "heal_e2e.db"

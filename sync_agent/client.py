@@ -33,7 +33,11 @@ class CloudSyncClient:
             "Content-Type": "application/json",
             "User-Agent": f"TallySyncAgent/{config.agent_id}",
         }
-        self._client = httpx.Client(timeout=config.cloud_timeout_seconds, headers=self.headers)
+        self._client = httpx.Client(
+            timeout=config.cloud_timeout_seconds,
+            headers=self.headers,
+            limits=httpx.Limits(max_keepalive_connections=2, keepalive_expiry=15.0),
+        )
 
     def close(self) -> None:
         self._client.close()
@@ -52,7 +56,7 @@ class CloudSyncClient:
     @retry(
         stop=stop_after_attempt(4),
         wait=wait_exponential(multiplier=1, min=1, max=15),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
+        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError, OSError)),
         reraise=True,
     )
     def get_company_state(self, company_guid: str) -> Optional[CompanySyncStateResponse]:
@@ -65,7 +69,7 @@ class CloudSyncClient:
     @retry(
         stop=stop_after_attempt(4),
         wait=wait_exponential(multiplier=1, min=1, max=20),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
+        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError, OSError)),
         reraise=True,
     )
     def push_masters(self, payload: MastersSyncRequest) -> SyncAckResponse:
@@ -77,7 +81,7 @@ class CloudSyncClient:
     @retry(
         stop=stop_after_attempt(4),
         wait=wait_exponential(multiplier=1, min=1, max=20),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
+        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError, OSError)),
         reraise=True,
     )
     def push_vouchers(self, payload: VouchersSyncRequest) -> SyncAckResponse:
@@ -89,7 +93,7 @@ class CloudSyncClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=10),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
+        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError, OSError)),
         reraise=True,
     )
     def push_reconcile(self, payload: ReconcileVouchersRequest) -> SyncAckResponse:
