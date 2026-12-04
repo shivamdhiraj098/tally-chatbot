@@ -401,6 +401,19 @@ def test_reconcile_self_heals_missing_vouchers_end_to_end(tmp_path):
             assert bs["balance_check"]["is_tallied"] is True
             assert bs["balance_check"]["difference"] == 0.0
 
+        # 5. Run --full-resync (force_full=True) over ALL existing vouchers -> zero duplicates, BS stays ₹0.00!
+        res_full = agent.run_cycle(force_full=True)
+        bharat_full = next(c for c in res_full["companies_synced"] if "Bharat" in c["company"])
+        assert "error" not in bharat_full
+        assert bharat_full["vouchers_synced"] == orig_count
+        with get_db_session() as session:
+            eng = TallyAccountingEngine(session)
+            bs2 = eng.get_balance_sheet("Bharat Steel", as_of_date=date(2026, 12, 1))
+            assert bs2["balance_check"]["is_tallied"] is True
+            assert bs2["balance_check"]["difference"] == 0.0
+            pnl2 = eng.get_profit_and_loss("Bharat Steel", from_date=date(2026, 4, 1), to_date=date(2026, 12, 1))
+            assert pnl2["trading_account"]["sales"] == 5980000.0
+
         agent.close()
     finally:
         sim_srv.should_exit = True

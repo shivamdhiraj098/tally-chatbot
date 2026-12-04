@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from backend.db.schema import (
@@ -687,6 +687,8 @@ class TallyRepository:
 
         # Pass 1: Upsert all Voucher headers in this batch & flush ONCE so v_obj.id is populated
         voucher_objs: list[tuple] = []
+        existing_ids_to_clear: list[int] = []
+        updated_existing_objs: list[Voucher] = []
         for vp in payload.vouchers:
             max_alter_seen = max(max_alter_seen, vp.alter_id)
             base_vtype = self._resolve_base_voucher_type(vp.voucher_type, vtype_parents)
@@ -740,14 +742,39 @@ class TallyRepository:
                 v_obj.is_postdated = vp.is_postdated
                 v_obj.is_deleted = False
                 v_obj.synced_at = _utcnow()
-                v_obj.ledger_entries.clear()
-                v_obj.inventory_entries.clear()
+                if v_obj.id is not None:
+                    existing_ids_to_clear.append(v_obj.id)
+                    updated_existing_objs.append(v_obj)
 
             voucher_objs.append((vp, v_obj))
 
-        self.session.flush()  # 1st batched flush: assigns v_obj.id & clears old children
+        self.session.flush()  # 1st batched flush: assigns v_obj.id for new vouchers
 
-        # Pass 2: Attach all Ledger Entries, Bill Allocations & Inventory Entries, then flush ONCE
+        # Bulk-clear old child rows for existing vouchers in 3 single SQL DELETEs
+        # (avoids ~900 lazy SELECT round-trips on --full-resync across Render <-> Supabase!)
+        if existing_ids_to_clear:
+            unique_clear_ids = list(dict.fromkeys(existing_ids_to_clear))
+            for i in range(0, len(unique_clear_ids), 500):
+                id_slice = unique_clear_ids[i : i + 500]
+                self.session.execute(
+                    delete(BillAllocation)
+                    .where(BillAllocation.voucher_id.in_(id_slice))
+                    .execution_options(synchronize_session=False)
+                )
+                self.session.execute(
+                    delete(VoucherLedgerEntry)
+                    .where(VoucherLedgerEntry.voucher_id.in_(id_slice))
+                    .execution_options(synchronize_session=False)
+                )
+                self.session.execute(
+                    delete(VoucherInventoryEntry)
+                    .where(VoucherInventoryEntry.voucher_id.in_(id_slice))
+                    .execution_options(synchronize_session=False)
+                )
+            for v_obj in updated_existing_objs:
+                self.session.expire(v_obj, ["ledger_entries", "inventory_entries"])
+
+        # Pass 2: Insert all Ledger Entries, Bill Allocations & Inventory Entries in bulk (0 lazy loads!)
         for vp, v_obj in voucher_objs:
             for le in vp.ledger_entries:
                 lname = _clean_name(le.ledger_name)
@@ -782,7 +809,7 @@ class TallyRepository:
                     is_party_ledger=le.is_party_ledger,
                     cost_centre=le.cost_centre,
                 )
-                v_obj.ledger_entries.append(vle)
+                self.session.add(vle)
 
                 for ba in le.bill_allocations:
                     credit_days = (
@@ -830,7 +857,7 @@ class TallyRepository:
                     amount=ie.amount,
                     discount_pct=ie.discount_pct,
                 )
-                v_obj.inventory_entries.append(vie)
+                self.session.add(vie)
 
             processed += 1
 

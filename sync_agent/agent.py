@@ -216,13 +216,23 @@ class TallySyncAgent:
                         continue
                     # CRITICAL: advance_checkpoint=False on intermediate chunks so an interruption
                     # NEVER skips remaining weeks on retry!
-                    stats["vouchers_synced"] += self._push_voucher_batches(
+                    pushed = self._push_voucher_batches(
                         comp.guid,
                         vouchers,
                         endpoint,
                         chunk_label=f"{c_start.strftime('%Y-%m')}",
                         target_max_alter=0,
                         advance_checkpoint=False,
+                    )
+                    stats["vouchers_synced"] += pushed
+                    logger.info(
+                        "Chunk %d/%d (%s..%s): synced %d vouchers for '%s'.",
+                        idx_chunk + 1,
+                        len(chunks),
+                        c_start,
+                        c_end,
+                        pushed,
+                        comp.name,
                     )
                 # ONLY advance company checkpoint AFTER every chunk has succeeded!
                 if comp.last_vch_alter_id > 0:
