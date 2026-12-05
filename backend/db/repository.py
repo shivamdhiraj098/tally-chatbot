@@ -899,9 +899,26 @@ class TallyRepository:
         if payload.to_date is not None:
             stmt = stmt.where(Voucher.voucher_date <= payload.to_date)
 
+        db_rows = list(self.session.execute(stmt).scalars())
+
+        # Safety guard: never bulk-wipe a populated company if Tally returned an empty GUID list
+        if not active_set and len(db_rows) > 10:
+            self.session.add(
+                SyncLog(
+                    company_id=company.id,
+                    sync_type="reconcile",
+                    records_processed=0,
+                    records_deleted=0,
+                    status="skipped_empty_guard",
+                    details=f"Refused empty active_guids wipe against {len(db_rows)} active vouchers",
+                )
+            )
+            self.session.flush()
+            return company, 0, []
+
         db_active_guids: set[str] = set()
         deleted_count = 0
-        for v in self.session.execute(stmt).scalars():
+        for v in db_rows:
             if v.guid not in active_set:
                 v.is_deleted = True
                 deleted_count += 1

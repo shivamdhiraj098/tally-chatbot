@@ -314,29 +314,41 @@ class TallySyncAgent:
         else:
             logger.debug("Company '%s' is up to date (ALTVCHID=%d).", comp.name, cloud_vch_id)
 
-        # 3. Periodic Deletion & Missing-Voucher Self-Healing Reconciliation
+        # 3. Fast Deletion & Missing-Voucher Self-Healing Reconciliation
+        # Runs automatically after any voucher delta sync (so delete+edit reflects within 20s!)
+        # AND periodically every `reconcile_interval_minutes` (catches pure deletes too).
         last_rec = self._last_reconcile_at.get(comp.guid)
         now = datetime.now()
         due_reconcile = (
             force_full
+            or stats["vouchers_synced"] > 0
             or last_rec is None
             or (now - last_rec).total_seconds() >= self.config.reconcile_interval_minutes * 60
         )
         if due_reconcile:
             try:
+                # Full-company GUID-only export (~1s, no TDL date filter overhead)
                 guids_xml = self._query_tally(
                     endpoint,
-                    build_voucher_guids_xml(comp.name, from_date=sync_start, to_date=sync_end),
+                    build_voucher_guids_xml(comp.name),
                     timeout=self.config.tally_fetch_timeout_seconds,
                 )
                 guid_date_map = parse_voucher_guids_with_dates_xml(guids_xml)
                 active_guids = list(guid_date_map.keys())
+                if not active_guids and cloud_state and cloud_state.voucher_count > 10:
+                    logger.warning(
+                        "Reconciliation skipped for '%s': Tally returned 0 GUIDs against %d cloud vouchers.",
+                        comp.name,
+                        cloud_state.voucher_count,
+                    )
+                    return stats
+
                 ack = self.cloud.push_reconcile(
                     ReconcileVouchersRequest(
                         company_guid=comp.guid,
                         active_guids=active_guids,
-                        from_date=sync_start,
-                        to_date=sync_end,
+                        from_date=None,
+                        to_date=None,
                     )
                 )
                 stats["reconciled_deleted"] = ack.deleted

@@ -228,13 +228,18 @@ def build_masters_xml(company_name: str, min_alter_id: int = 0) -> str:
 </ENVELOPE>"""
 
 
+def _tdl_date(d: date) -> str:
+    """Format date as TallyPrime's universal TDL literal (e.g. '01-Apr-2026')."""
+    return d.strftime("%d-%b-%Y")
+
+
 def build_vouchers_xml(
     company_name: str,
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     min_alter_id: int = 0,
 ) -> str:
-    """Read-only TDL request exporting Vouchers (by explicit $Date range and/or ALTERID delta)."""
+    """Read-only TDL request exporting Vouchers (by explicit $Date range or ALTERID delta)."""
     cname = escape(company_name)
     date_vars = ""
     filter_names: list[str] = []
@@ -242,21 +247,27 @@ def build_vouchers_xml(
 
     if from_date is not None:
         date_vars += f"\n        <SVFROMDATE>{from_date.strftime('%Y%m%d')}</SVFROMDATE>"
-        filter_names.append("FromDateFilter")
-        filter_defs.append(
-            f'\n          <SYSTEM TYPE="Formulae" NAME="FromDateFilter">$Date &gt;= $$Date:"{from_date.strftime("%Y%m%d")}"</SYSTEM>'
-        )
     if to_date is not None:
         date_vars += f"\n        <SVTODATE>{to_date.strftime('%Y%m%d')}</SVTODATE>"
-        filter_names.append("ToDateFilter")
-        filter_defs.append(
-            f'\n          <SYSTEM TYPE="Formulae" NAME="ToDateFilter">$Date &lt;= $$Date:"{to_date.strftime("%Y%m%d")}"</SYSTEM>'
-        )
+
     if min_alter_id > 0:
+        # Incremental delta sync: filter strictly by AlterId (fastest & never hides backdated edits!)
         filter_names.append("ChangedVouchersFilter")
         filter_defs.append(
             f'\n          <SYSTEM TYPE="Formulae" NAME="ChangedVouchersFilter">$$Number:$AlterId &gt; {int(min_alter_id)}</SYSTEM>'
         )
+    else:
+        # Chunked date-range export: apply universal DD-MMM-YYYY TDL $Date formulas
+        if from_date is not None:
+            filter_names.append("FromDateFilter")
+            filter_defs.append(
+                f'\n          <SYSTEM TYPE="Formulae" NAME="FromDateFilter">$Date &gt;= $$Date:"{_tdl_date(from_date)}"</SYSTEM>'
+            )
+        if to_date is not None:
+            filter_names.append("ToDateFilter")
+            filter_defs.append(
+                f'\n          <SYSTEM TYPE="Formulae" NAME="ToDateFilter">$Date &lt;= $$Date:"{_tdl_date(to_date)}"</SYSTEM>'
+            )
 
     filter_ref = f"<FILTERS>{', '.join(filter_names)}</FILTERS>" if filter_names else ""
     filter_block = "".join(filter_defs)
@@ -293,27 +304,13 @@ def build_voucher_guids_xml(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
 ) -> str:
-    """Ultra-lightweight TDL request returning only active Voucher GUIDs & dates for reconciliation."""
+    """Ultra-lightweight TDL request returning active Voucher GUIDs & dates for deletion sync."""
     cname = escape(company_name)
     date_vars = ""
-    filter_names: list[str] = []
-    filter_defs: list[str] = []
-
     if from_date is not None:
         date_vars += f"\n        <SVFROMDATE>{from_date.strftime('%Y%m%d')}</SVFROMDATE>"
-        filter_names.append("GuidFromDateFilter")
-        filter_defs.append(
-            f'\n          <SYSTEM TYPE="Formulae" NAME="GuidFromDateFilter">$Date &gt;= $$Date:"{from_date.strftime("%Y%m%d")}"</SYSTEM>'
-        )
     if to_date is not None:
         date_vars += f"\n        <SVTODATE>{to_date.strftime('%Y%m%d')}</SVTODATE>"
-        filter_names.append("GuidToDateFilter")
-        filter_defs.append(
-            f'\n          <SYSTEM TYPE="Formulae" NAME="GuidToDateFilter">$Date &lt;= $$Date:"{to_date.strftime("%Y%m%d")}"</SYSTEM>'
-        )
-
-    filter_ref = f"<FILTERS>{', '.join(filter_names)}</FILTERS>" if filter_names else ""
-    filter_block = "".join(filter_defs)
 
     return f"""<ENVELOPE>
   <HEADER>
@@ -332,9 +329,8 @@ def build_voucher_guids_xml(
         <TDLMESSAGE>
           <COLLECTION NAME="VoucherGuidsSync" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
-            {filter_ref}
             <NATIVEMETHOD>GUID, DATE</NATIVEMETHOD>
-          </COLLECTION>{filter_block}
+          </COLLECTION>
         </TDLMESSAGE>
       </TDL>
     </DESC>

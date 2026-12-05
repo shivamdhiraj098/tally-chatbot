@@ -131,21 +131,24 @@ def test_build_vouchers_xml_omits_redundant_inventoryentries_and_passes_readonly
     assert_readonly_tally_xml(xml_delta)
     assert "<SVFROMDATE>20260401</SVFROMDATE>" in xml_delta
     assert "<SVTODATE>20270331</SVTODATE>" in xml_delta
-    assert "FromDateFilter" in xml_delta
-    assert "ToDateFilter" in xml_delta
     assert "ChangedVouchersFilter" in xml_delta
     assert "ALLINVENTORYENTRIES.*" in xml_delta
     assert ", INVENTORYENTRIES.*" not in xml_delta
 
-    xml_guids = build_voucher_guids_xml(
+    # Chunked date-range export (min_alter_id=0) uses Tally's universal DD-MMM-YYYY TDL literal
+    xml_chunk = build_vouchers_xml(
         "KUSHAL AGRO INDUSTRIES (2026-2027)",
         from_date=date(2026, 4, 1),
-        to_date=date(2027, 3, 31),
+        to_date=date(2026, 4, 7),
     )
+    assert_readonly_tally_xml(xml_chunk)
+    assert '$$Date:"01-Apr-2026"' in xml_chunk
+    assert '$$Date:"07-Apr-2026"' in xml_chunk
+
+    xml_guids = build_voucher_guids_xml("KUSHAL AGRO INDUSTRIES (2026-2027)")
     assert_readonly_tally_xml(xml_guids)
-    assert "GuidFromDateFilter" in xml_guids
-    assert "GuidToDateFilter" in xml_guids
     assert "<NATIVEMETHOD>GUID, DATE</NATIVEMETHOD>" in xml_guids
+    assert "GuidFromDateFilter" not in xml_guids
 
     parsed = parse_voucher_guids_with_dates_xml(
         "<ENVELOPE><VOUCHER><GUID>g1</GUID><DATE>20260512</DATE></VOUCHER></ENVELOPE>"
@@ -460,6 +463,42 @@ def test_balance_sheet_tallies_to_zero_with_manual_stock_in_hand_ledger_and_part
         assert bs["balance_check"]["difference"] == 0.0
         # Total assets = ₹5,19,54,308 stock + ₹15,00,000 cash = ₹5,34,54,308
         assert bs["assets"]["total"] == pytest.approx(53454308.0)
+
+
+def test_reconcile_empty_active_guids_safety_guard():
+    """An empty active_guids response MUST NOT wipe a populated company (>10 vouchers)."""
+    from shared.models import ReconcileVouchersRequest
+
+    engine = build_engine("sqlite:///:memory:")
+    init_db(engine)
+    Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    with Session() as session:
+        sim = TallySimulatorState()
+        repo = TallyRepository(session)
+        meta = parse_companies_xml(_render_companies_xml(sim))[0]  # Bharat Steel (>10 vouchers)
+        sc = sim.companies[meta.name]
+        repo.sync_masters(parse_masters_xml(_render_masters_xml(sc), meta, is_full_sync=True))
+        vchs = parse_vouchers_xml(_render_vouchers_xml(sc))
+        assert len(vchs) > 10
+        repo.sync_vouchers(
+            VouchersSyncRequest(company_guid=meta.guid, vouchers=vchs, max_vch_alter_id=meta.last_vch_alter_id)
+        )
+        session.commit()
+
+        _comp, deleted, missing = repo.reconcile_vouchers(
+            ReconcileVouchersRequest(company_guid=meta.guid, active_guids=[])
+        )
+        session.commit()
+        assert deleted == 0
+        assert missing == []
+
+        still_active = list(
+            session.execute(
+                select(Voucher).where(Voucher.is_deleted.is_(False))
+            ).scalars()
+        )
+        assert len(still_active) == len(vchs)
 
 
 def test_reconcile_self_heals_missing_vouchers_end_to_end(tmp_path):
