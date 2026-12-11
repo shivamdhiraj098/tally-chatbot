@@ -290,7 +290,7 @@ def build_vouchers_xml(
           <COLLECTION NAME="VouchersSync" ISMODIFY="No">
             <TYPE>Voucher</TYPE>
             {filter_ref}
-            <FETCH>GUID, MASTERID, ALTERID, DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ISPOSTDATED, ALLLEDGERENTRIES.*, LEDGERENTRIES.*, ALLINVENTORYENTRIES.*</FETCH>
+            <FETCH>GUID, MASTERID, ALTERID, DATE, VOUCHERTYPENAME, VOUCHERNUMBER, REFERENCE, PARTYLEDGERNAME, NARRATION, ISCANCELLED, ISOPTIONAL, ISPOSTDATED, IRN, IRNACKNO, IRNACKDATE, EWAYBILLNO, EWAYBILLDETAILS.*, ALLLEDGERENTRIES.*, LEDGERENTRIES.*, ALLINVENTORYENTRIES.*</FETCH>
           </COLLECTION>{filter_block}
         </TDLMESSAGE>
       </TDL>
@@ -583,6 +583,21 @@ def parse_vouchers_xml(raw_xml: str) -> list[VoucherPayload]:
         is_optional = _bool(elem, "ISOPTIONAL", False)
         is_postdated = _bool(elem, "ISPOSTDATED", False)
 
+        # GST e-Invoice (IRN / Ack No) & e-Way Bill markers populated by TallyPrime when invoice is finalized
+        irn = _text(elem, "IRN")
+        irn_ack_no = _text(elem, "IRNACKNO")
+        irn_ack_date = parse_tally_date(_text(elem, "IRNACKDATE"))
+        eway_bill_no = _text(elem, "EWAYBILLNO") or _text(elem, "EWAYBILLNUMBER")
+        if not eway_bill_no:
+            for ewb_el in elem.findall("EWAYBILLDETAILS.LIST"):
+                eway_bill_no = (
+                    _text(ewb_el, "BILLNUMBER")
+                    or _text(ewb_el, "EWAYBILLNO")
+                    or _text(ewb_el, "EWAYBILLNUMBER")
+                )
+                if eway_bill_no:
+                    break
+
         # Inventory elements: ALWAYS prefer ALLINVENTORYENTRIES.LIST if present so we NEVER
         # double-count when Tally exports both ALLINVENTORYENTRIES.LIST and INVENTORYENTRIES.LIST!
         all_inv_elems = elem.findall("ALLINVENTORYENTRIES.LIST")
@@ -665,6 +680,10 @@ def parse_vouchers_xml(raw_xml: str) -> list[VoucherPayload]:
                 is_cancelled=is_cancelled,
                 is_optional=is_optional,
                 is_postdated=is_postdated,
+                irn=irn,
+                irn_ack_no=irn_ack_no,
+                irn_ack_date=irn_ack_date,
+                eway_bill_no=eway_bill_no,
                 ledger_entries=ledger_entries,
                 inventory_entries=inventory_entries,
             )

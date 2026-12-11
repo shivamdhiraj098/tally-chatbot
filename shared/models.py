@@ -123,6 +123,10 @@ class VoucherPayload(BaseModel):
     is_cancelled: bool = False
     is_optional: bool = False
     is_postdated: bool = False
+    irn: Optional[str] = None
+    irn_ack_no: Optional[str] = None
+    irn_ack_date: Optional[date] = None
+    eway_bill_no: Optional[str] = None
     ledger_entries: list[VoucherLedgerEntryPayload] = Field(default_factory=list)
     inventory_entries: list[VoucherInventoryEntryPayload] = Field(default_factory=list)
 

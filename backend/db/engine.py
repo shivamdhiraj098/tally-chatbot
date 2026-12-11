@@ -115,7 +115,7 @@ def init_db(engine: Engine | None = None) -> None:
     target = engine or get_engine()
     Base.metadata.create_all(bind=target)
 
-    # Safe idempotent additive migration for existing Supabase/SQLite databases
+    # Safe idempotent additive migrations for existing Supabase/SQLite databases
     insp = inspect(target)
     if insp.has_table("notification_preferences"):
         cols = {c["name"] for c in insp.get_columns("notification_preferences")}
@@ -127,6 +127,20 @@ def init_db(engine: Engine | None = None) -> None:
                         "ADD COLUMN live_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE"
                     )
                 )
+
+    if insp.has_table("vouchers"):
+        v_cols = {c["name"] for c in insp.get_columns("vouchers")}
+        v_migrations = [
+            ("irn", "VARCHAR(128)"),
+            ("irn_ack_no", "VARCHAR(64)"),
+            ("irn_ack_date", "DATE"),
+            ("eway_bill_no", "VARCHAR(64)"),
+        ]
+        missing_v = [(col, col_type) for col, col_type in v_migrations if col not in v_cols]
+        if missing_v:
+            with target.begin() as conn:
+                for col, col_type in missing_v:
+                    conn.execute(text(f"ALTER TABLE vouchers ADD COLUMN {col} {col_type}"))
 
 
 @contextmanager

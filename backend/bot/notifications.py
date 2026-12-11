@@ -406,14 +406,16 @@ def _event_header(ev: dict[str, Any]) -> str:
     vtype = (ev.get("voucher_type") or "Entry").strip()
     base = (ev.get("base_voucher_type") or vtype).strip().lower()
 
+    if action == "finalized_invoice":
+        return "✅ **Finalized Sales Invoice**"
     if action == "new_billing":
         return "🧾 **New Billing in Tally**"
     if action == "edited_billing":
-        return "✏️ **Billing Edited in Tally**"
+        return "✏️ **Finalized Invoice Edited in Tally**"
     if action == "cancelled":
-        return f"❌ **{vtype} Cancelled in Tally**"
+        return f"❌ **{vtype} Invoice Cancelled in Tally**" if base == "sales" else f"❌ **{vtype} Cancelled in Tally**"
     if action == "deleted":
-        return f"🗑️ **{vtype} Deleted in Tally**"
+        return f"🗑️ **{vtype} Invoice Deleted in Tally**" if base == "sales" else f"🗑️ **{vtype} Deleted in Tally**"
     if action == "edited_entry":
         return f"✏️ **{vtype} Edited in Tally**"
 
@@ -435,16 +437,18 @@ def _event_short_tag(ev: dict[str, Any]) -> str:
     action = ev.get("action") or "new_entry"
     vtype = (ev.get("voucher_type") or "Entry").strip()
     base = (ev.get("base_voucher_type") or vtype).strip().lower()
+    if action == "finalized_invoice":
+        return "✅ Invoice"
     if action == "new_billing":
         return "🧾 New Bill"
     if action == "edited_billing":
-        return "✏️ Bill Edited"
+        return "✏️ Invoice Edited"
     if action == "edited_entry":
         return f"✏️ {vtype} Edited"
     if action == "cancelled":
-        return f"❌ {vtype} Cancelled"
+        return "❌ Invoice Cancelled" if base == "sales" else f"❌ {vtype} Cancelled"
     if action == "deleted":
-        return f"🗑️ {vtype} Deleted"
+        return "🗑️ Invoice Deleted" if base == "sales" else f"🗑️ {vtype} Deleted"
     if base == "receipt":
         return "📥 Receipt"
     if base == "payment":
@@ -505,11 +509,14 @@ def format_live_tally_alert(
         lines = [
             _event_header(ev),
             f"**{comp}**",
-            f"• **Voucher:** {vtype}{vno} | **Date:** {dt_lbl}",
+            f"• **Invoice:** {vtype}{vno} | **Date:** {dt_lbl}"
+            if action == "finalized_invoice"
+            else f"• **Voucher:** {vtype}{vno} | **Date:** {dt_lbl}",
         ]
         if party:
             lines.append(f"• **Party:** {party}")
-        lines.append(f"• **Amount:** {_format_amount_change(ev)}")
+        amt_label = "Final Amount" if action == "finalized_invoice" else "Amount"
+        lines.append(f"• **{amt_label}:** {_format_amount_change(ev)}")
 
         if action in ("edited_billing", "edited_entry"):
             non_amt_changes = [c for c in (ev.get("changes") or []) if c != "amount"]
@@ -521,6 +528,17 @@ def format_live_tally_alert(
         prod_str = _format_products_inline(ev.get("products") or [], max_items=4)
         if prod_str:
             lines.append(f"• **Products:** {prod_str}")
+
+        # Show e-Invoice Ack / e-Way Bill proof on finalized invoices
+        inv_badges: list[str] = []
+        if ev.get("irn_ack_no"):
+            inv_badges.append(f"e-Invoice Ack `{ev['irn_ack_no']}`")
+        elif ev.get("irn"):
+            inv_badges.append("e-Invoice IRN Verified")
+        if ev.get("eway_bill_no"):
+            inv_badges.append(f"e-Way Bill `{ev['eway_bill_no']}`")
+        if inv_badges:
+            lines.append("• **Verified:** " + " | ".join(inv_badges))
 
         accts = ev.get("accounts") or []
         if accts:
@@ -541,7 +559,11 @@ def format_live_tally_alert(
             lines.append(f"• **Note:** {short_narr}")
 
         # Interactive engagement prompt so the owner can immediately drill deeper
-        quick_hint = 'Reply "todays billing"' if "billing" in action else 'Reply "todays entries"'
+        quick_hint = (
+            'Reply "todays billing"'
+            if action in ("finalized_invoice", "new_billing", "edited_billing")
+            else 'Reply "todays entries"'
+        )
         if party:
             short_p = party.split(",")[0].strip()[:26].rstrip()
             quick_hint += f' or "{short_p} ledger"'
@@ -558,8 +580,9 @@ def format_live_tally_alert(
     for ev in events:
         act = ev.get("action") or "new_entry"
         label = {
+            "finalized_invoice": "Finalized Invoices",
             "new_billing": "New Billing",
-            "edited_billing": "Billing Edited",
+            "edited_billing": "Invoice Edited",
             "new_entry": "New Entry",
             "edited_entry": "Entry Edited",
             "cancelled": "Cancelled",

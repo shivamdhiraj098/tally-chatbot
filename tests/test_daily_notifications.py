@@ -145,11 +145,44 @@ async def test_daily_notification_digest_and_idempotent_scheduler(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_live_tally_alerts_for_new_billing_entry_edit_cancel_delete_and_migration(tmp_path):
+async def test_live_tally_alerts_only_fire_on_finalized_sales_invoices_and_migrate(tmp_path):
     from decimal import Decimal
     from sqlalchemy import inspect, text
 
-    # 1. Verify additive column migration on an existing table lacking `live_alerts_enabled`
+    # 1. Verify TallyPrime XML parser extracts IRN, IRNACKNO, IRNACKDATE & EWAYBILLDETAILS.LIST
+    sample_einvoice_xml = """<ENVELOPE><BODY><DATA><COLLECTION>
+      <VOUCHER VCHTYPE="Sales">
+        <GUID>XML-EINV-001</GUID>
+        <ALTERID>50001</ALTERID>
+        <DATE>20261211</DATE>
+        <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+        <VOUCHERNUMBER>KAI/26-27/316</VOUCHERNUMBER>
+        <PARTYLEDGERNAME>Kushal Tractors, Bhatapara</PARTYLEDGERNAME>
+        <IRN>4b3f11223344556677889900aabbccddeeff0011223344556677889900aabbcc</IRN>
+        <IRNACKNO>112610045678901</IRNACKNO>
+        <IRNACKDATE>20261211</IRNACKDATE>
+        <EWAYBILLDETAILS.LIST>
+          <BILLNUMBER>541098765432</BILLNUMBER>
+        </EWAYBILLDETAILS.LIST>
+        <ALLLEDGERENTRIES.LIST>
+          <LEDGERNAME>Kushal Tractors, Bhatapara</LEDGERNAME>
+          <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+          <AMOUNT>-145000.00</AMOUNT>
+        </ALLLEDGERENTRIES.LIST>
+        <ALLLEDGERENTRIES.LIST>
+          <LEDGERNAME>Tanker Sales @ 18%</LEDGERNAME>
+          <AMOUNT>145000.00</AMOUNT>
+        </ALLLEDGERENTRIES.LIST>
+      </VOUCHER>
+    </COLLECTION></DATA></BODY></ENVELOPE>"""
+    parsed_einv = parse_vouchers_xml(sample_einvoice_xml)
+    assert len(parsed_einv) == 1
+    assert parsed_einv[0].irn.startswith("4b3f1122")
+    assert parsed_einv[0].irn_ack_no == "112610045678901"
+    assert parsed_einv[0].irn_ack_date == date(2026, 12, 11)
+    assert parsed_einv[0].eway_bill_no == "541098765432"
+
+    # 2. Verify additive column migration on legacy tables lacking `live_alerts_enabled` & `irn`/`eway_bill_no`
     mig_db = tmp_path / "legacy_migrate.db"
     eng_mig = build_engine(f"sqlite:///{mig_db.as_posix()}")
     with eng_mig.begin() as conn:
@@ -165,9 +198,27 @@ async def test_live_tally_alerts_for_new_billing_entry_edit_cancel_delete_and_mi
             )
         )
         conn.execute(text("INSERT INTO notification_preferences (telegram_user_id) VALUES (999001)"))
+        conn.execute(
+            text(
+                "CREATE TABLE vouchers ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "company_id INTEGER NOT NULL, "
+                "guid VARCHAR(128) NOT NULL, "
+                "voucher_date DATE NOT NULL, "
+                "voucher_type VARCHAR(128) NOT NULL, "
+                "base_voucher_type VARCHAR(64) NOT NULL, "
+                "total_amount NUMERIC(18,2) NOT NULL DEFAULT 0, "
+                "is_cancelled BOOLEAN NOT NULL DEFAULT 0, "
+                "is_optional BOOLEAN NOT NULL DEFAULT 0, "
+                "is_postdated BOOLEAN NOT NULL DEFAULT 0, "
+                "is_deleted BOOLEAN NOT NULL DEFAULT 0)"
+            )
+        )
     init_db(eng_mig)
-    cols = {c["name"] for c in inspect(eng_mig).get_columns("notification_preferences")}
-    assert "live_alerts_enabled" in cols
+    np_cols = {c["name"] for c in inspect(eng_mig).get_columns("notification_preferences")}
+    v_cols = {c["name"] for c in inspect(eng_mig).get_columns("vouchers")}
+    assert "live_alerts_enabled" in np_cols
+    assert {"irn", "irn_ack_no", "irn_ack_date", "eway_bill_no"}.issubset(v_cols)
     with eng_mig.connect() as conn:
         val = conn.execute(
             text("SELECT live_alerts_enabled FROM notification_preferences WHERE telegram_user_id = 999001")
@@ -175,7 +226,7 @@ async def test_live_tally_alerts_for_new_billing_entry_edit_cancel_delete_and_mi
         assert bool(val) is True
     eng_mig.dispose()
 
-    # 2. Boot clean DB and run initial sync (chunk_label='2026-04' -> MUST emit 0 live alerts!)
+    # 3. Boot clean DB and run initial bulk sync (MUST emit 0 live alerts)
     db_file = tmp_path / "live_alerts.db"
     reset_engine(f"sqlite:///{db_file.as_posix()}")
     init_db()
@@ -197,17 +248,6 @@ async def test_live_tally_alerts_for_new_billing_entry_edit_cancel_delete_and_mi
                 chunk_label="2026-04",
             )
         )
-        assert repo.last_voucher_events == []  # Initial bulk sync NEVER spams!
-
-        # Reconcile-heal chunk also NEVER spams!
-        repo.sync_vouchers(
-            VouchersSyncRequest(
-                company_guid=meta.guid,
-                vouchers=[vchs[0]],
-                max_vch_alter_id=base_alter,
-                chunk_label="reconcile-heal",
-            )
-        )
         assert repo.last_voucher_events == []
 
         # Users: 111111 (env), 222222 (owner, live ON), 333333 (live OFF, daily ON)
@@ -217,146 +257,76 @@ async def test_live_tally_alerts_for_new_billing_entry_edit_cancel_delete_and_mi
 
     bot = _FakeTelegramBot()
     env_ids = {111111}
-    ts = datetime(2026, 12, 11, 15, 25, tzinfo=IST)
+    ts = datetime(2026, 12, 11, 16, 19, tzinfo=IST)
 
-    # 3. Live delta NEW BILLING (with 2 lines of same product -> aggregated cleanly!)
-    new_bill_guid = "LIVE-BILL-GUID-001"
-    new_bill = VoucherPayload(
-        guid=new_bill_guid,
-        alter_id=base_alter + 10,
-        voucher_date=date(2026, 12, 11),
-        voucher_type="GST Sales",
-        voucher_number="KAI/901",
-        party_ledger_name="Sharma Infrastructure Pvt Ltd",
-        narration="Dispatched 12 units via Transport",
-        ledger_entries=[
-            VoucherLedgerEntryPayload(
-                ledger_name="Sharma Infrastructure Pvt Ltd",
-                amount=Decimal("-525000.00"),
-                is_party_ledger=True,
-            ),
-            VoucherLedgerEntryPayload(
-                ledger_name="Sales - Steel & Hardware",
-                amount=Decimal("500000.00"),
-            ),
-            VoucherLedgerEntryPayload(
-                ledger_name="Output CGST",
-                amount=Decimal("12500.00"),
-            ),
-            VoucherLedgerEntryPayload(
-                ledger_name="Output SGST",
-                amount=Decimal("12500.00"),
-            ),
-        ],
-        inventory_entries=[
-            VoucherInventoryEntryPayload(
-                stock_item_name="TMT Steel Bars 12mm",
-                quantity=Decimal("5"),
-                unit="MT",
-                rate=Decimal("50000"),
-                amount=Decimal("250000"),
-            ),
-            VoucherInventoryEntryPayload(
-                stock_item_name="TMT Steel Bars 12mm",
-                quantity=Decimal("5"),
-                unit="MT",
-                rate=Decimal("50000"),
-                amount=Decimal("250000"),
-            ),
-        ],
-    )
-    with get_db_session() as session:
-        repo = TallyRepository(session)
-        repo.sync_vouchers(
-            VouchersSyncRequest(
-                company_guid=meta.guid,
-                vouchers=[new_bill],
-                max_vch_alter_id=base_alter + 10,
-                chunk_label="delta",
-            )
-        )
-        bill_events = list(repo.last_voucher_events)
-
-    assert len(bill_events) == 1
-    assert bill_events[0]["action"] == "new_billing"
-    assert bill_events[0]["products"] == [
-        {"item_name": "TMT Steel Bars 12mm", "quantity": 10.0, "unit": "MT", "amount": 500000.0}
-    ]
-    sent_bill = await dispatch_live_tally_events(bot, env_ids, bill_events, current_ist=ts)
-    assert sent_bill == 2
-    assert {m["chat_id"] for m in bot.messages} == {111111, 222222}  # 333333 skipped!
-    bill_txt = bot.messages[0]["text"]
-    assert "New Billing in Tally" in bill_txt
-    assert "KAI/901" in bill_txt
-    assert "TMT Steel Bars 12mm (10 MT)" in bill_txt
-    assert "[B/S]" in bill_txt and "[P&amp;L]" in bill_txt
-
-    # 4. Re-sending exact same alter_id -> 0 duplicate events!
-    with get_db_session() as session:
-        repo = TallyRepository(session)
-        repo.sync_vouchers(
-            VouchersSyncRequest(
-                company_guid=meta.guid,
-                vouchers=[new_bill],
-                max_vch_alter_id=base_alter + 10,
-                chunk_label="delta",
-            )
-        )
-        assert repo.last_voucher_events == []
-
-    # 5. Live delta EDIT of that bill (higher alter_id, amount 5.25L -> 6.30L)
-    edited_bill = new_bill.model_copy(
-        update={
-            "alter_id": base_alter + 20,
-            "ledger_entries": [
+    def _make_bill(alter: int, amt: Decimal, *, irn=None, ack=None, ewb=None, cancelled=False):
+        return VoucherPayload(
+            guid="LIVE-BILL-GUID-316",
+            alter_id=alter,
+            voucher_date=date(2026, 12, 11),
+            voucher_type="GST Sales",
+            voucher_number="KAI/26-27/316",
+            party_ledger_name="Sharma Infrastructure Pvt Ltd",
+            narration="Tanker dispatch confirmed",
+            is_cancelled=cancelled,
+            irn=irn,
+            irn_ack_no=ack,
+            irn_ack_date=date(2026, 12, 11) if ack else None,
+            eway_bill_no=ewb,
+            ledger_entries=[
                 VoucherLedgerEntryPayload(
                     ledger_name="Sharma Infrastructure Pvt Ltd",
-                    amount=Decimal("-630000.00"),
+                    amount=-amt,
                     is_party_ledger=True,
                 ),
                 VoucherLedgerEntryPayload(
                     ledger_name="Sales - Steel & Hardware",
-                    amount=Decimal("600000.00"),
+                    amount=amt,
                 ),
-                VoucherLedgerEntryPayload(ledger_name="Output CGST", amount=Decimal("15000.00")),
-                VoucherLedgerEntryPayload(ledger_name="Output SGST", amount=Decimal("15000.00")),
             ],
-        }
-    )
-    with get_db_session() as session:
-        repo = TallyRepository(session)
-        repo.sync_vouchers(
-            VouchersSyncRequest(
-                company_guid=meta.guid,
-                vouchers=[edited_bill],
-                max_vch_alter_id=base_alter + 20,
-                chunk_label="delta",
-            )
+            inventory_entries=[
+                VoucherInventoryEntryPayload(
+                    stock_item_name="TMT Steel Bars 12mm",
+                    quantity=Decimal("1"),
+                    unit="PCS",
+                    rate=amt,
+                    amount=amt,
+                ),
+            ],
         )
-        edit_events = list(repo.last_voucher_events)
 
-    assert len(edit_events) == 1
-    assert edit_events[0]["action"] == "edited_billing"
-    assert edit_events[0]["old_amount"] == 525000.0
-    assert edit_events[0]["amount"] == 630000.0
-    edit_msg = format_live_tally_alert(edit_events, current_ist=ts)
-    assert "Billing Edited in Tally" in edit_msg
-    assert "₹5,25,000.00" in edit_msg and "₹6,30,000.00" in edit_msg and "+₹1,05,000.00" in edit_msg
+    # 4. Exact cashier workflow: Draft save (1.13L) -> Price edit (1.55L) -> Manager price edit (1.45L)
+    #    ALL 3 have NO IRN / e-Way Bill yet -> MUST emit ZERO live Telegram alerts!
+    for step_alter, step_amt in [
+        (base_alter + 10, Decimal("113000.00")),
+        (base_alter + 20, Decimal("155000.00")),
+        (base_alter + 30, Decimal("145000.00")),
+    ]:
+        with get_db_session() as session:
+            repo = TallyRepository(session)
+            repo.sync_vouchers(
+                VouchersSyncRequest(
+                    company_guid=meta.guid,
+                    vouchers=[_make_bill(step_alter, step_amt)],
+                    max_vch_alter_id=step_alter,
+                    chunk_label="delta",
+                )
+            )
+            assert repo.last_voucher_events == [], "Un-invoiced draft/edit must NOT trigger live alert!"
 
-    # 6. Live delta NEW RECEIPT + CANCELLED + RECONCILE DELETED
-    rcpt_guid = "LIVE-RCPT-GUID-002"
+    # 5. Non-Sales entries (Receipts / Payments) MUST stay silent during the day (saved for 7:30 PM PDF)
     new_rcpt = VoucherPayload(
-        guid=rcpt_guid,
-        alter_id=base_alter + 30,
+        guid="LIVE-RCPT-GUID-768",
+        alter_id=base_alter + 35,
         voucher_date=date(2026, 12, 11),
         voucher_type="Receipt",
-        voucher_number="RCP/777",
+        voucher_number="768",
         party_ledger_name="Sharma Infrastructure Pvt Ltd",
         ledger_entries=[
-            VoucherLedgerEntryPayload(ledger_name="HDFC Bank Current A/c", amount=Decimal("-400000.00")),
+            VoucherLedgerEntryPayload(ledger_name="HDFC Bank Current A/c", amount=Decimal("-100000.00")),
             VoucherLedgerEntryPayload(
                 ledger_name="Sharma Infrastructure Pvt Ltd",
-                amount=Decimal("400000.00"),
+                amount=Decimal("100000.00"),
                 is_party_ledger=True,
             ),
         ],
@@ -367,44 +337,103 @@ async def test_live_tally_alerts_for_new_billing_entry_edit_cancel_delete_and_mi
             VouchersSyncRequest(
                 company_guid=meta.guid,
                 vouchers=[new_rcpt],
-                max_vch_alter_id=base_alter + 30,
+                max_vch_alter_id=base_alter + 35,
                 chunk_label="delta",
             )
         )
-        rcpt_events = list(repo.last_voucher_events)
-    assert len(rcpt_events) == 1 and rcpt_events[0]["action"] == "new_entry"
-    assert "New Receipt in Tally" in format_live_tally_alert(rcpt_events, current_ist=ts)
+        assert repo.last_voucher_events == []
 
-    # Cancel the bill in Tally
-    cancelled_bill = edited_bill.model_copy(update={"alter_id": base_alter + 40, "is_cancelled": True})
+    # 6. Cashier clicks Generate e-Invoice at 4:19 PM (IRN + Ack No stamped!) -> fires ONCE!
     with get_db_session() as session:
         repo = TallyRepository(session)
         repo.sync_vouchers(
             VouchersSyncRequest(
                 company_guid=meta.guid,
-                vouchers=[cancelled_bill],
+                vouchers=[
+                    _make_bill(
+                        base_alter + 40,
+                        Decimal("145000.00"),
+                        irn="4b3f11223344556677889900aabbccddeeff",
+                        ack="112610045678901",
+                    )
+                ],
                 max_vch_alter_id=base_alter + 40,
+                chunk_label="delta",
+            )
+        )
+        fin_events = list(repo.last_voucher_events)
+
+    assert len(fin_events) == 1
+    assert fin_events[0]["action"] == "finalized_invoice"
+    assert fin_events[0]["amount"] == 145000.0
+    sent_cnt = await dispatch_live_tally_events(bot, env_ids, fin_events, current_ist=ts)
+    assert sent_cnt == 2
+    assert {m["chat_id"] for m in bot.messages} == {111111, 222222}  # 333333 skipped!
+    txt = bot.messages[0]["text"]
+    assert "Finalized Sales Invoice" in txt
+    assert "KAI/26-27/316" in txt
+    assert "₹1,45,000.00" in txt
+    assert "112610045678901" in txt
+    assert "[B/S]" in txt and "[P&amp;L]" in txt
+
+    # 7. Adding e-Way Bill 30s later with NO amount/party change -> MUST NOT send a duplicate alert!
+    with get_db_session() as session:
+        repo = TallyRepository(session)
+        repo.sync_vouchers(
+            VouchersSyncRequest(
+                company_guid=meta.guid,
+                vouchers=[
+                    _make_bill(
+                        base_alter + 50,
+                        Decimal("145000.00"),
+                        irn="4b3f11223344556677889900aabbccddeeff",
+                        ack="112610045678901",
+                        ewb="541098765432",
+                    )
+                ],
+                max_vch_alter_id=base_alter + 50,
+                chunk_label="delta",
+            )
+        )
+        assert repo.last_voucher_events == []
+
+    # 8. Cancelling an already-finalized invoice -> DOES notify owner!
+    with get_db_session() as session:
+        repo = TallyRepository(session)
+        repo.sync_vouchers(
+            VouchersSyncRequest(
+                company_guid=meta.guid,
+                vouchers=[
+                    _make_bill(
+                        base_alter + 60,
+                        Decimal("145000.00"),
+                        irn="4b3f11223344556677889900aabbccddeeff",
+                        ack="112610045678901",
+                        ewb="541098765432",
+                        cancelled=True,
+                    )
+                ],
+                max_vch_alter_id=base_alter + 60,
                 chunk_label="delta",
             )
         )
         cancel_events = list(repo.last_voucher_events)
     assert len(cancel_events) == 1 and cancel_events[0]["action"] == "cancelled"
-    assert "Cancelled in Tally" in format_live_tally_alert(cancel_events, current_ist=ts)
+    assert "Invoice Cancelled in Tally" in format_live_tally_alert(cancel_events, current_ist=ts)
 
-    # Delete the receipt via reconcile_vouchers (omit rcpt_guid from active_guids)
-    keep_guids = [v.guid for v in vchs] + [new_bill_guid]
+    # 9. Deleting a Receipt via reconcile -> silent; deleting a finalized invoice -> alerts!
+    keep_guids = [v.guid for v in vchs] + ["LIVE-BILL-GUID-316"]
     with get_db_session() as session:
         repo = TallyRepository(session)
         _, del_cnt, _ = repo.reconcile_vouchers(
             ReconcileVouchersRequest(company_guid=meta.guid, active_guids=keep_guids)
         )
-        del_events = list(repo.last_voucher_events)
-    assert del_cnt == 1
-    assert len(del_events) == 1 and del_events[0]["action"] == "deleted"
-    assert "Deleted in Tally" in format_live_tally_alert(del_events, current_ist=ts)
+        assert del_cnt == 1
+        assert repo.last_voucher_events == []  # Deleted Receipt stays silent!
 
-    # 7. Multi-event grouping (8 events -> 1 compact message with top 5 + "…and 3 more")
-    many_events = [dict(rcpt_events[0], voucher_number=f"RCP/{i}") for i in range(1, 9)]
+    # 10. Multi-invoice grouping (8 finalized invoices -> 1 compact summary with top 5 + "…and 3 more")
+    many_events = [dict(fin_events[0], voucher_number=f"KAI/{i}") for i in range(1, 9)]
     grouped_msg = format_live_tally_alert(many_events, current_ist=ts)
     assert "8 Live Tally Updates" in grouped_msg
+    assert "Finalized Invoices: 8" in grouped_msg
     assert "and 3 more update(s)" in grouped_msg

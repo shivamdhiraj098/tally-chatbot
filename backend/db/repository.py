@@ -140,6 +140,17 @@ def _clean_name(value: Optional[str]) -> str:
     return cleaned
 
 
+def _has_finalized_invoice(
+    irn: Optional[str], irn_ack_no: Optional[str], eway_bill_no: Optional[str]
+) -> bool:
+    """Return True when TallyPrime has stamped a GST e-Invoice (IRN / Ack No) or e-Way Bill."""
+    return bool(
+        (irn or "").strip()
+        or (irn_ack_no or "").strip()
+        or (eway_bill_no or "").strip()
+    )
+
+
 class TallyRepository:
     """Encapsulates all database reads/writes for syncing and user management."""
 
@@ -749,6 +760,10 @@ class TallyRepository:
                     is_optional=vp.is_optional,
                     is_postdated=vp.is_postdated,
                     is_deleted=False,
+                    irn=vp.irn,
+                    irn_ack_no=vp.irn_ack_no,
+                    irn_ack_date=vp.irn_ack_date,
+                    eway_bill_no=vp.eway_bill_no,
                 )
                 self.session.add(v_obj)
                 existing_vouchers[vp.guid] = v_obj
@@ -763,6 +778,9 @@ class TallyRepository:
                     "total_amount": Decimal(str(v_obj.total_amount or 0)),
                     "is_cancelled": bool(v_obj.is_cancelled),
                     "is_deleted": bool(v_obj.is_deleted),
+                    "is_finalized": _has_finalized_invoice(
+                        v_obj.irn, v_obj.irn_ack_no, v_obj.eway_bill_no
+                    ),
                 }
                 v_obj.master_id = vp.master_id
                 v_obj.alter_id = max(v_obj.alter_id, vp.alter_id)
@@ -778,6 +796,10 @@ class TallyRepository:
                 v_obj.is_optional = vp.is_optional
                 v_obj.is_postdated = vp.is_postdated
                 v_obj.is_deleted = False
+                v_obj.irn = vp.irn
+                v_obj.irn_ack_no = vp.irn_ack_no
+                v_obj.irn_ack_date = vp.irn_ack_date
+                v_obj.eway_bill_no = vp.eway_bill_no
                 v_obj.synced_at = _utcnow()
                 if v_obj.id is not None:
                     existing_ids_to_clear.append(v_obj.id)
@@ -923,40 +945,44 @@ class TallyRepository:
                     event_products_agg[pkey]["qty"] += abs(Decimal(str(ie.quantity or 0)))
                     event_products_agg[pkey]["amt"] += abs(Decimal(str(ie.amount or 0)))
 
-            # Build real-time event for newly created, edited, or cancelled accounting vouchers
+            # Build real-time event ONLY for finalized Sales Invoices (e-Invoice IRN / e-Way Bill generated)!
+            # Draft saves, pre-invoice price edits, and Receipts/Payments/Purchases stay silent during the day
+            # and are included in the 7:30 PM evening PDF summary.
             if capture_live_events:
+                is_sales = (base_vtype or "").strip().lower() == "sales"
                 is_non_acct = (
                     vp.is_optional
                     or vp.is_postdated
                     or (base_vtype or "").strip().lower() in NON_ACCOUNTING_VOUCHER_TYPES_LOWER
                 )
-                if not is_non_acct:
-                    is_sales = (base_vtype or "").strip().lower() == "sales"
+                if is_sales and not is_non_acct:
+                    now_finalized = _has_finalized_invoice(vp.irn, vp.irn_ack_no, vp.eway_bill_no)
+                    prev_finalized = bool(
+                        prev_snapshot is not None
+                        and not prev_snapshot["is_deleted"]
+                        and prev_snapshot.get("is_finalized")
+                    )
                     action: Optional[str] = None
                     changes: list[str] = []
                     old_amount_val: Optional[float] = None
 
-                    if prev_snapshot is None or prev_snapshot["is_deleted"]:
+                    if now_finalized and not prev_finalized:
+                        # Exact moment cashier generated e-Invoice / e-Way Bill -> notify ONCE with final confirmed price!
                         if not vp.is_cancelled:
-                            action = "new_billing" if is_sales else "new_entry"
-                    else:
-                        # Skip duplicate re-sends of the exact same alter_id
+                            action = "finalized_invoice"
+                    elif prev_finalized and prev_snapshot is not None:
+                        # Already-finalized invoice: only notify if cancelled OR materially edited (amount/party/date/no)
                         if int(vp.alter_id or 0) > prev_snapshot["alter_id"]:
                             if not prev_snapshot["is_cancelled"] and vp.is_cancelled:
                                 action = "cancelled"
                             elif not vp.is_cancelled:
-                                action = "edited_billing" if is_sales else "edited_entry"
                                 old_amt = prev_snapshot["total_amount"]
-                                old_amount_val = float(old_amt)
                                 if old_amt != total_amount:
+                                    old_amount_val = float(old_amt)
                                     changes.append("amount")
                                 if (prev_snapshot["party"] or "") != (vp.party_ledger_name or ""):
                                     changes.append(
                                         f"Party: {prev_snapshot['party'] or '—'} → {vp.party_ledger_name or '—'}"
-                                    )
-                                if (prev_snapshot["voucher_type"] or "") != (vp.voucher_type or ""):
-                                    changes.append(
-                                        f"Type: {prev_snapshot['voucher_type']} → {vp.voucher_type}"
                                     )
                                 if prev_snapshot["voucher_date"] != vp.voucher_date:
                                     changes.append(
@@ -966,6 +992,9 @@ class TallyRepository:
                                     changes.append(
                                         f"No: {prev_snapshot['voucher_number'] or '—'} → {vp.voucher_number or '—'}"
                                     )
+                                # Suppress duplicate ping when e-Way Bill is added 30s after IRN with no amount/party change!
+                                if changes:
+                                    action = "edited_billing"
 
                     if action is not None:
                         live_events.append(
@@ -983,6 +1012,9 @@ class TallyRepository:
                                 "amount": float(total_amount),
                                 "old_amount": old_amount_val,
                                 "changes": changes,
+                                "irn": vp.irn,
+                                "irn_ack_no": vp.irn_ack_no,
+                                "eway_bill_no": vp.eway_bill_no,
                                 "products": [
                                     {
                                         "item_name": p["item_name"],
@@ -1063,13 +1095,14 @@ class TallyRepository:
             if v.guid not in active_set:
                 v.is_deleted = True
                 deleted_count += 1
-                is_non_acct = (
-                    v.is_optional
-                    or v.is_postdated
-                    or v.is_cancelled
-                    or (v.base_voucher_type or "").strip().lower() in NON_ACCOUNTING_VOUCHER_TYPES_LOWER
+                is_finalized_sales = (
+                    (v.base_voucher_type or "").strip().lower() == "sales"
+                    and not v.is_optional
+                    and not v.is_postdated
+                    and not v.is_cancelled
+                    and _has_finalized_invoice(v.irn, v.irn_ack_no, v.eway_bill_no)
                 )
-                if not is_non_acct:
+                if is_finalized_sales:
                     deleted_events.append(
                         {
                             "action": "deleted",
@@ -1085,6 +1118,9 @@ class TallyRepository:
                             "amount": float(Decimal(str(v.total_amount or 0))),
                             "old_amount": None,
                             "changes": [],
+                            "irn": v.irn,
+                            "irn_ack_no": v.irn_ack_no,
+                            "eway_bill_no": v.eway_bill_no,
                             "products": [],
                             "accounts": [],
                             "narration": (v.narration or "").strip() or None,

@@ -268,6 +268,10 @@ class Voucher(Base):
     is_optional: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_postdated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    irn: Mapped[Optional[str]] = mapped_column(String(128))
+    irn_ack_no: Mapped[Optional[str]] = mapped_column(String(64))
+    irn_ack_date: Mapped[Optional[date]] = mapped_column(Date)
+    eway_bill_no: Mapped[Optional[str]] = mapped_column(String(64))
     synced_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
