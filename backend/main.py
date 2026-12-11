@@ -217,6 +217,7 @@ def create_app() -> FastAPI:
             "database_host": db_diag["host"],
             "telegram_mode": getattr(app.state, "telegram_mode", "disabled"),
             "daily_notifications": "active" if getattr(app.state, "notifications_active", False) else "disabled",
+            "live_alerts": "active" if getattr(app.state, "notifications_active", False) else "disabled",
             "companies_synced": info["company_count"],
             "agents": info["sync_agents"],
         }
@@ -299,50 +300,85 @@ def create_app() -> FastAPI:
                 message=f"Synced {processed} masters for {company.name}",
             )
 
+    def _schedule_live_alerts(events: list[dict]) -> None:
+        """Fire-and-forget Telegram alerts for live Tally changes (0ms added to office sync)."""
+        if not events:
+            return
+        bot_app = getattr(app.state, "bot_app", None)
+        if bot_app is None:
+            return
+        from backend.bot.notifications import dispatch_live_tally_events
+
+        env_ids = get_settings().allowed_telegram_id_set
+
+        async def _send_safe() -> None:
+            try:
+                await dispatch_live_tally_events(bot_app.bot, env_ids, events)
+            except Exception:
+                logger.exception("Live Tally Telegram alert dispatch failed")
+
+        task = asyncio.create_task(_send_safe())
+        app.state.bg_tasks.add(task)
+        task.add_done_callback(app.state.bg_tasks.discard)
+
     @app.post(
         "/api/v1/sync/vouchers",
         response_model=SyncAckResponse,
         dependencies=[Depends(verify_sync_api_key)],
     )
-    def sync_vouchers(payload: VouchersSyncRequest):
-        with get_db_session() as session:
-            repo = TallyRepository(session)
-            try:
+    async def sync_vouchers(payload: VouchersSyncRequest):
+        def _do_sync():
+            with get_db_session() as session:
+                repo = TallyRepository(session)
                 company, processed = repo.sync_vouchers(payload)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-            return SyncAckResponse(
-                company_guid=company.guid,
-                processed=processed,
-                last_mst_alter_id=company.last_mst_alter_id,
-                last_vch_alter_id=company.last_vch_alter_id,
-                message=f"Synced {processed} vouchers for {company.name}",
-            )
+                ack = SyncAckResponse(
+                    company_guid=company.guid,
+                    processed=processed,
+                    last_mst_alter_id=company.last_mst_alter_id,
+                    last_vch_alter_id=company.last_vch_alter_id,
+                    message=f"Synced {processed} vouchers for {company.name}",
+                )
+                return ack, list(repo.last_voucher_events)
+
+        try:
+            ack, events = await asyncio.to_thread(_do_sync)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        _schedule_live_alerts(events)
+        return ack
 
     @app.post(
         "/api/v1/sync/reconcile",
         response_model=SyncAckResponse,
         dependencies=[Depends(verify_sync_api_key)],
     )
-    def reconcile_vouchers(payload: ReconcileVouchersRequest):
-        with get_db_session() as session:
-            repo = TallyRepository(session)
-            try:
+    async def reconcile_vouchers(payload: ReconcileVouchersRequest):
+        def _do_reconcile():
+            with get_db_session() as session:
+                repo = TallyRepository(session)
                 company, deleted, missing_guids = repo.reconcile_vouchers(payload)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-            return SyncAckResponse(
-                company_guid=company.guid,
-                processed=len(payload.active_guids),
-                deleted=deleted,
-                missing_guids=missing_guids,
-                last_mst_alter_id=company.last_mst_alter_id,
-                last_vch_alter_id=company.last_vch_alter_id,
-                message=(
-                    f"Reconciled {company.name}: marked {deleted} deleted, "
-                    f"detected {len(missing_guids)} missing"
-                ),
-            )
+                ack = SyncAckResponse(
+                    company_guid=company.guid,
+                    processed=len(payload.active_guids),
+                    deleted=deleted,
+                    missing_guids=missing_guids,
+                    last_mst_alter_id=company.last_mst_alter_id,
+                    last_vch_alter_id=company.last_vch_alter_id,
+                    message=(
+                        f"Reconciled {company.name}: marked {deleted} deleted, "
+                        f"detected {len(missing_guids)} missing"
+                    ),
+                )
+                return ack, list(repo.last_voucher_events)
+
+        try:
+            ack, events = await asyncio.to_thread(_do_reconcile)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        _schedule_live_alerts(events)
+        return ack
 
     @app.post(
         "/api/v1/sync/heartbeat",

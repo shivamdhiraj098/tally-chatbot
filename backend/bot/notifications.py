@@ -34,6 +34,7 @@ from backend.db.engine import get_db_session
 from backend.db.repository import TallyRepository
 from backend.db.schema import Company, Voucher
 from backend.visuals.pdf_reports import render_daily_billing_pdf, render_daybook_pdf
+from shared.formatting import format_inr, format_inr_short
 
 logger = logging.getLogger("tally_daily_notifications")
 
@@ -386,3 +387,273 @@ async def daily_notification_loop(
         except Exception:
             logger.exception("Daily notification scheduler tick failed")
         await asyncio.sleep(poll_seconds)
+
+
+# ======================================================================
+# Real-Time Live Tally Event Alerts (New Billing / Entry / Edit / Delete)
+# ======================================================================
+def _format_event_date(iso_date: Optional[str]) -> str:
+    if not iso_date:
+        return "Today"
+    try:
+        return date.fromisoformat(iso_date).strftime("%d %b %Y")
+    except Exception:
+        return str(iso_date)
+
+
+def _event_header(ev: dict[str, Any]) -> str:
+    action = ev.get("action") or "new_entry"
+    vtype = (ev.get("voucher_type") or "Entry").strip()
+    base = (ev.get("base_voucher_type") or vtype).strip().lower()
+
+    if action == "new_billing":
+        return "🧾 **New Billing in Tally**"
+    if action == "edited_billing":
+        return "✏️ **Billing Edited in Tally**"
+    if action == "cancelled":
+        return f"❌ **{vtype} Cancelled in Tally**"
+    if action == "deleted":
+        return f"🗑️ **{vtype} Deleted in Tally**"
+    if action == "edited_entry":
+        return f"✏️ **{vtype} Edited in Tally**"
+
+    # action == "new_entry"
+    if base == "receipt":
+        return "📥 **New Receipt in Tally**"
+    if base == "payment":
+        return "📤 **New Payment in Tally**"
+    if base == "purchase":
+        return "📦 **New Purchase in Tally**"
+    if base == "contra":
+        return "🏦 **New Contra Entry in Tally**"
+    if base in ("credit note", "debit note"):
+        return f"📝 **New {vtype} in Tally**"
+    return f"📒 **New {vtype} Entry in Tally**"
+
+
+def _event_short_tag(ev: dict[str, Any]) -> str:
+    action = ev.get("action") or "new_entry"
+    vtype = (ev.get("voucher_type") or "Entry").strip()
+    base = (ev.get("base_voucher_type") or vtype).strip().lower()
+    if action == "new_billing":
+        return "🧾 New Bill"
+    if action == "edited_billing":
+        return "✏️ Bill Edited"
+    if action == "edited_entry":
+        return f"✏️ {vtype} Edited"
+    if action == "cancelled":
+        return f"❌ {vtype} Cancelled"
+    if action == "deleted":
+        return f"🗑️ {vtype} Deleted"
+    if base == "receipt":
+        return "📥 Receipt"
+    if base == "payment":
+        return "📤 Payment"
+    if base == "purchase":
+        return "📦 Purchase"
+    return f"📒 {vtype}"
+
+
+def _format_products_inline(products: list[dict[str, Any]], max_items: int = 4) -> str:
+    if not products:
+        return ""
+    parts = []
+    for p in products[:max_items]:
+        qty = p.get("quantity") or 0
+        unit = f" {p['unit']}" if p.get("unit") else ""
+        parts.append(f"{p['item_name']} ({qty:g}{unit})")
+    if len(products) > max_items:
+        parts.append(f"+{len(products) - max_items} more")
+    return ", ".join(parts)
+
+
+def _format_amount_change(ev: dict[str, Any]) -> str:
+    sym = ev.get("currency_symbol") or "₹"
+    amt = float(ev.get("amount") or 0.0)
+    old_amt = ev.get("old_amount")
+    if old_amt is not None and abs(amt - float(old_amt)) > 0.005:
+        diff = amt - float(old_amt)
+        sign = "+" if diff > 0 else "-"
+        return (
+            f"{format_inr(old_amt, sym)} → **{format_inr(amt, sym)}** "
+            f"({sign}{format_inr(abs(diff), sym)})"
+        )
+    return f"**{format_inr(amt, sym)}** ({format_inr_short(amt, sym)})"
+
+
+def format_live_tally_alert(
+    events: list[dict[str, Any]],
+    current_ist: Optional[datetime] = None,
+) -> str:
+    """Format 1 or more real-time Tally voucher changes into a single crisp, engaging Telegram alert."""
+    if not events:
+        return ""
+
+    now = current_ist or now_ist()
+    time_lbl = now.strftime("%I:%M %p IST").lstrip("0")
+
+    # Case 1: Single live event (90% of day-to-day office activity) -> rich individual card
+    if len(events) == 1:
+        ev = events[0]
+        comp = ev.get("company_name") or "Tally Company"
+        vtype = ev.get("voucher_type") or "Entry"
+        vno = f" #{ev['voucher_number']}" if ev.get("voucher_number") else ""
+        dt_lbl = _format_event_date(ev.get("voucher_date"))
+        party = (ev.get("party") or "").strip()
+        action = ev.get("action") or "new_entry"
+
+        lines = [
+            _event_header(ev),
+            f"**{comp}**",
+            f"• **Voucher:** {vtype}{vno} | **Date:** {dt_lbl}",
+        ]
+        if party:
+            lines.append(f"• **Party:** {party}")
+        lines.append(f"• **Amount:** {_format_amount_change(ev)}")
+
+        if action in ("edited_billing", "edited_entry"):
+            non_amt_changes = [c for c in (ev.get("changes") or []) if c != "amount"]
+            if non_amt_changes:
+                lines.append("• **Updated:** " + "; ".join(non_amt_changes[:3]))
+            elif "amount" not in (ev.get("changes") or []):
+                lines.append("• **Updated:** Line items, accounts, or narration modified")
+
+        prod_str = _format_products_inline(ev.get("products") or [], max_items=4)
+        if prod_str:
+            lines.append(f"• **Products:** {prod_str}")
+
+        accts = ev.get("accounts") or []
+        if accts:
+            stmts = sorted({a["statement"] for a in accts if a.get("statement")})
+            if stmts:
+                lines.append("• **Format:** " + " + ".join(stmts))
+            acct_tags = [
+                f"{a['side']} {a['ledger_name']} [{'P&L' if a.get('statement') == 'Profit & Loss' else 'B/S'}]"
+                for a in accts[:4]
+            ]
+            if len(accts) > 4:
+                acct_tags.append(f"+{len(accts) - 4} more")
+            lines.append("• **Accounts:** " + ", ".join(acct_tags))
+
+        narr = (ev.get("narration") or "").strip()
+        if narr:
+            short_narr = narr if len(narr) <= 110 else narr[:107].rstrip() + "…"
+            lines.append(f"• **Note:** {short_narr}")
+
+        # Interactive engagement prompt so the owner can immediately drill deeper
+        quick_hint = 'Reply "todays billing"' if "billing" in action else 'Reply "todays entries"'
+        if party:
+            short_p = party.split(",")[0].strip()[:26].rstrip()
+            quick_hint += f' or "{short_p} ledger"'
+        lines.append(f"\n_Live at {time_lbl} • {quick_hint} anytime_")
+        return "\n".join(lines)
+
+    # Case 2: Multiple live events in the same 20s sync batch -> single grouped alert (zero phone spam!)
+    companies = sorted({ev.get("company_name") or "Tally" for ev in events})
+    comp_title = companies[0] if len(companies) == 1 else f"{len(companies)} Companies"
+    sym = events[0].get("currency_symbol") or "₹"
+    total_val = sum(float(ev.get("amount") or 0.0) for ev in events)
+
+    counts: dict[str, int] = {}
+    for ev in events:
+        act = ev.get("action") or "new_entry"
+        label = {
+            "new_billing": "New Billing",
+            "edited_billing": "Billing Edited",
+            "new_entry": "New Entry",
+            "edited_entry": "Entry Edited",
+            "cancelled": "Cancelled",
+            "deleted": "Deleted",
+        }.get(act, "Update")
+        counts[label] = counts.get(label, 0) + 1
+    summary_str = ", ".join(f"{k}: {v}" for k, v in counts.items())
+
+    lines = [
+        f"⚡ **{len(events)} Live Tally Updates**",
+        f"**{comp_title}**",
+        f"• **Summary:** {summary_str} | **Total:** **{format_inr_short(total_val, sym)}**",
+        "",
+    ]
+
+    max_show = 5
+    for ev in events[:max_show]:
+        tag = _event_short_tag(ev)
+        vno = f" #{ev['voucher_number']}" if ev.get("voucher_number") else ""
+        party = (ev.get("party") or "—").strip()
+        amt_str = _format_amount_change(ev)
+        detail = _format_products_inline(ev.get("products") or [], max_items=2)
+        if not detail and ev.get("accounts"):
+            stmts = sorted(
+                {"P&L" if a.get("statement") == "Profit & Loss" else "B/S" for a in ev["accounts"]}
+            )
+            detail = "/".join(stmts)
+        extra = f" — {detail}" if detail else ""
+        lines.append(f"• **{tag}{vno}** | {party}: {amt_str}{extra}")
+
+    if len(events) > max_show:
+        lines.append(
+            f"\n_…and {len(events) - max_show} more update(s). Reply \"todays entries\" or `/pdf daybook` for all._"
+        )
+    lines.append(f"\n_Live at {time_lbl} • Reply \"todays billing\" or \"todays entries\" anytime_")
+    return "\n".join(lines)
+
+
+async def dispatch_live_tally_events(
+    bot: Bot,
+    env_allowed_ids: set[int],
+    events: list[dict[str, Any]],
+    current_ist: Optional[datetime] = None,
+) -> int:
+    """Send real-time Tally change alerts to all authorized users who have live alerts enabled."""
+    if not events:
+        return 0
+
+    def _find_live_recipients() -> list[int]:
+        with get_db_session() as session:
+            repo = TallyRepository(session)
+            all_ids = repo.list_all_authorized_user_ids(env_allowed_ids)
+            recipients: list[int] = []
+            for uid in all_ids:
+                pref = repo.get_or_create_notification_pref(
+                    uid, default_time_ist=DEFAULT_NOTIFY_TIME_IST
+                )
+                if pref.live_alerts_enabled:
+                    recipients.append(uid)
+            return recipients
+
+    recipients = await asyncio.to_thread(_find_live_recipients)
+    if not recipients:
+        return 0
+
+    msg_text = format_live_tally_alert(events, current_ist=current_ist)
+    if not msg_text:
+        return 0
+
+    html_msg = _md_to_html(msg_text)
+    notified = 0
+    for uid in recipients:
+        try:
+            try:
+                await bot.send_message(
+                    chat_id=uid,
+                    text=html_msg[:4000],
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except BadRequest:
+                await bot.send_message(
+                    chat_id=uid,
+                    text=msg_text[:4000],
+                    disable_web_page_preview=True,
+                )
+            notified += 1
+        except TelegramError as exc:
+            logger.warning("Could not deliver live Tally alert to Telegram user %s: %s", uid, exc)
+
+    logger.info(
+        "Dispatched live Tally alert (%d event(s)) to %d/%d authorized user(s).",
+        len(events),
+        notified,
+        len(recipients),
+    )
+    return notified

@@ -164,12 +164,15 @@ class TallyTelegramBot:
             "/pdf pnl | bs | tb | cash | sales | purchase | stock | daybook | gst\n"
             "Or simply add \"pdf\" to any message (e.g. \"all debtors pdf\", \"Das tractors pdf\")!\n"
             "Long lists that exceed Telegram's limit also switch to PDF automatically.\n\n"
-            "Daily Automatic Notifications (7:30 PM IST):\n"
-            "/notify — View daily notification status & time\n"
-            "/notify now — Send today's Billing + Entries digest right now\n"
-            "/notify latest — Preview digest using latest active Tally date\n"
-            "/notify 19:30 (or 8:30pm) — Change daily IST time\n"
-            "/notify on | off — Enable or pause daily notifications\n\n"
+            "Live Tally Alerts & Evening PDF Digest:\n"
+            "• Instant real-time alerts whenever any new billing, entry, edit, or deletion happens in Tally!\n"
+            "/notify — View Live Alerts + Evening PDF Digest status\n"
+            "/notify live on | off — Toggle instant live Tally alerts\n"
+            "/notify daily on | off — Toggle 7:30 PM evening PDF summary\n"
+            "/notify now — Send today's Billing + Entries PDFs right now\n"
+            "/notify latest — Preview 2-PDF digest using latest active Tally date\n"
+            "/notify 19:30 (or 8:30pm) — Change evening summary time (IST)\n"
+            "/notify on | off — Enable or pause ALL notifications\n\n"
             "Instant Quick Commands (zero AI wait):\n"
             "/overview — Consolidated CEO snapshot (all companies)\n"
             "/companies — Synced companies & last sync times\n"
@@ -263,14 +266,14 @@ class TallyTelegramBot:
         await self._send(update, "Conversation memory cleared. Ask me a fresh question!")
 
     async def cmd_notify(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Manage daily Billing + Entries Telegram notifications (/notify [on|off|HH:MM|now|latest])."""
+        """Manage Live Tally Entry Alerts & Evening PDF Digest (/notify [on|off|live on/off|daily on/off|HH:MM|now|latest])."""
         if not await self._guard(update):
             return
         if not update.effective_user or not update.effective_chat:
             return
         uid = update.effective_user.id
         arg_str = " ".join(context.args).strip() if context.args else ""
-        arg_low = arg_str.lower()
+        arg_low = " ".join(arg_str.lower().split())
 
         if not arg_low:
             def _load_pref():
@@ -278,46 +281,102 @@ class TallyTelegramBot:
                     p = TallyRepository(session).get_or_create_notification_pref(
                         uid, default_time_ist=DEFAULT_NOTIFY_TIME_IST
                     )
-                    return p.enabled, p.notify_time_ist, p.last_sent_date
+                    return p.enabled, p.live_alerts_enabled, p.notify_time_ist, p.last_sent_date
 
-            enabled, t_ist, last_dt = await asyncio.to_thread(_load_pref)
-            status_lbl = "ON (Active)" if enabled else "OFF (Paused)"
+            enabled, live_on, t_ist, last_dt = await asyncio.to_thread(_load_pref)
+            live_lbl = "ON (Instant — every new bill, entry, edit & delete)" if live_on else "OFF (Paused)"
+            daily_lbl = f"ON at **{format_time_12h(t_ist)}** (`{t_ist}`)" if enabled else "OFF (Paused)"
             msg = (
-                "**Daily Tally Notifications** _(Today's Billing + Today's Entries, Message + PDF)_\n\n"
-                f"• **Status:** **{status_lbl}**\n"
-                f"• **Scheduled Time:** **{format_time_12h(t_ist)}** (`{t_ist}`)\n"
-                f"• **Last Sent:** {last_dt.isoformat() if last_dt else 'Not sent yet'}\n\n"
+                "**Tally Notification Settings**\n\n"
+                f"• **⚡ Live Tally Alerts:** **{live_lbl}**\n"
+                f"• **📄 Evening PDF Digest:** {daily_lbl}\n"
+                f"• **Last Evening Digest:** {last_dt.isoformat() if last_dt else 'Not sent yet'}\n\n"
                 "**Commands:**\n"
-                "• `/notify now` — Send today's Billing + Entries digest right now\n"
-                "• `/notify latest` — Preview full 2-PDF digest using latest active Tally date\n"
-                "• `/notify 19:30` _(or `/notify 8:30pm`)_ — Change daily time (IST)\n"
-                "• `/notify on` / `/notify off` — Enable or pause notifications"
+                "• `/notify live on` / `/notify live off` — Toggle instant real-time alerts\n"
+                "• `/notify daily on` / `/notify daily off` — Toggle evening PDF wrap-up\n"
+                "• `/notify on` / `/notify off` — Turn BOTH on or off\n"
+                "• `/notify now` — Send today's Billing + Entries PDFs right now\n"
+                "• `/notify latest` — Preview 2-PDF digest using latest active Tally date\n"
+                "• `/notify 19:30` _(or `/notify 8:30pm`)_ — Change evening digest time (IST)"
             )
             await self._send_html_text(update, msg)
+            return
+
+        if arg_low in ("live on", "live enable", "live start", "instant on"):
+            def _live_on():
+                with get_db_session() as session:
+                    TallyRepository(session).update_notification_pref(uid, live_alerts_enabled=True)
+
+            await asyncio.to_thread(_live_on)
+            await self._send_html_text(
+                update,
+                "⚡ **Live Tally Alerts enabled!** You will be notified within ~20 seconds whenever any new billing, entry, edit, or deletion is recorded in Tally.",
+            )
+            return
+
+        if arg_low in ("live off", "live disable", "live stop", "live mute", "instant off"):
+            def _live_off():
+                with get_db_session() as session:
+                    TallyRepository(session).update_notification_pref(uid, live_alerts_enabled=False)
+
+            await asyncio.to_thread(_live_off)
+            await self._send_html_text(
+                update,
+                "Live Tally Alerts **paused** for your account. Evening PDF digest remains unchanged. Send `/notify live on` anytime to re-enable.",
+            )
+            return
+
+        if arg_low in ("daily on", "daily enable", "evening on"):
+            def _daily_on():
+                with get_db_session() as session:
+                    p = TallyRepository(session).update_notification_pref(uid, enabled=True)
+                    return p.notify_time_ist
+
+            t_ist = await asyncio.to_thread(_daily_on)
+            await self._send_html_text(
+                update,
+                f"📄 **Evening PDF Digest enabled** — Today's Billing (Msg + PDF) & Today's Entries (Msg + PDF) will arrive daily at **{format_time_12h(t_ist)}**.",
+            )
+            return
+
+        if arg_low in ("daily off", "daily disable", "evening off"):
+            def _daily_off():
+                with get_db_session() as session:
+                    TallyRepository(session).update_notification_pref(uid, enabled=False)
+
+            await asyncio.to_thread(_daily_off)
+            await self._send_html_text(
+                update,
+                "Evening PDF Digest **paused**. Live real-time alerts remain unchanged. Send `/notify daily on` anytime to re-enable.",
+            )
             return
 
         if arg_low in ("on", "enable", "start"):
             def _enable():
                 with get_db_session() as session:
-                    p = TallyRepository(session).update_notification_pref(uid, enabled=True)
+                    p = TallyRepository(session).update_notification_pref(
+                        uid, enabled=True, live_alerts_enabled=True
+                    )
                     return p.notify_time_ist
 
             t_ist = await asyncio.to_thread(_enable)
             await self._send_html_text(
                 update,
-                f"Daily notifications **enabled** — you will receive Today's Billing (Msg + PDF) & Today's Entries (Msg + PDF) daily at **{format_time_12h(t_ist)}**.",
+                f"All notifications **enabled** — ⚡ **Live Tally Alerts** (instant on every new bill/entry/edit) + 📄 **Evening PDF Digest** at **{format_time_12h(t_ist)}**.",
             )
             return
 
         if arg_low in ("off", "disable", "stop", "mute"):
             def _disable():
                 with get_db_session() as session:
-                    TallyRepository(session).update_notification_pref(uid, enabled=False)
+                    TallyRepository(session).update_notification_pref(
+                        uid, enabled=False, live_alerts_enabled=False
+                    )
 
             await asyncio.to_thread(_disable)
             await self._send_html_text(
                 update,
-                "Daily notifications **paused** for your account. Send `/notify on` anytime to re-enable.",
+                "All notifications (Live Alerts + Evening PDF Digest) **paused** for your account. Send `/notify on` or `/notify live on` anytime to re-enable.",
             )
             return
 
@@ -368,7 +427,7 @@ class TallyTelegramBot:
 
         await self._send_html_text(
             update,
-            "Invalid option. Try `/notify`, `/notify now`, `/notify latest`, `/notify 19:30`, `/notify 8:30pm`, `/notify on`, or `/notify off`.",
+            "Invalid option. Try `/notify`, `/notify live on`, `/notify live off`, `/notify daily on`, `/notify daily off`, `/notify now`, `/notify latest`, `/notify 19:30`, `/notify on`, or `/notify off`.",
         )
 
     async def _send_html_text(self, update: Update, text: str) -> None:

@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from typing import Generator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.config import get_settings
@@ -111,9 +111,22 @@ def reset_engine(database_url: str | None = None) -> Engine:
 
 
 def init_db(engine: Engine | None = None) -> None:
-    """Create all tables and indexes if they do not exist."""
+    """Create all tables and indexes if they do not exist, and apply safe additive column migrations."""
     target = engine or get_engine()
     Base.metadata.create_all(bind=target)
+
+    # Safe idempotent additive migration for existing Supabase/SQLite databases
+    insp = inspect(target)
+    if insp.has_table("notification_preferences"):
+        cols = {c["name"] for c in insp.get_columns("notification_preferences")}
+        if "live_alerts_enabled" not in cols:
+            with target.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE notification_preferences "
+                        "ADD COLUMN live_alerts_enabled BOOLEAN NOT NULL DEFAULT TRUE"
+                    )
+                )
 
 
 @contextmanager

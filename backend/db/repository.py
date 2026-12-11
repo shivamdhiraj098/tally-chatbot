@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -112,6 +112,20 @@ STANDARD_BASE_VOUCHER_TYPES = {
     "job work out order",
 }
 
+NON_ACCOUNTING_VOUCHER_TYPES_LOWER = {
+    "memo",
+    "memorandum",
+    "sales order",
+    "purchase order",
+    "delivery note",
+    "receipt note",
+    "reversing journal",
+    "rejections in",
+    "rejections out",
+    "job work in order",
+    "job work out order",
+}
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -131,6 +145,7 @@ class TallyRepository:
 
     def __init__(self, session: Session):
         self.session = session
+        self.last_voucher_events: list[dict[str, Any]] = []
 
     def upsert_company(self, meta: CompanySyncMeta) -> Company:
         company = self.session.execute(
@@ -644,9 +659,18 @@ class TallyRepository:
 
     def sync_vouchers(self, payload: VouchersSyncRequest) -> tuple[Company, int]:
         """Idempotently upsert a batch of vouchers, their ledger entries, bills, and inventory."""
+        self.last_voucher_events = []
         company = self.get_company_by_guid(payload.company_guid)
         if company is None:
             raise ValueError(f"Unknown company_guid '{payload.company_guid}'. Sync masters first.")
+
+        # Only emit live Telegram change events on incremental delta syncs for an already-initialized company
+        # (NEVER spam during initial sync, --full-resync, or reconcile-heal!)
+        capture_live_events = (
+            (payload.chunk_label or "").strip().lower() == "delta"
+            and int(company.last_vch_alter_id or 0) > 0
+        )
+        live_events: list[dict[str, Any]] = []
 
         # Lookup maps for fast O(1) resolution
         ledgers_by_name: dict[str, Ledger] = {
@@ -706,6 +730,7 @@ class TallyRepository:
             total_amount = max(total_dr, total_cr)
 
             v_obj = existing_vouchers.get(vp.guid)
+            prev_snapshot: Optional[dict[str, Any]] = None
             if v_obj is None:
                 v_obj = Voucher(
                     company_id=company.id,
@@ -728,6 +753,17 @@ class TallyRepository:
                 self.session.add(v_obj)
                 existing_vouchers[vp.guid] = v_obj
             else:
+                prev_snapshot = {
+                    "alter_id": int(v_obj.alter_id or 0),
+                    "voucher_date": v_obj.voucher_date,
+                    "voucher_type": v_obj.voucher_type,
+                    "base_voucher_type": v_obj.base_voucher_type,
+                    "voucher_number": v_obj.voucher_number,
+                    "party": v_obj.party_ledger_name,
+                    "total_amount": Decimal(str(v_obj.total_amount or 0)),
+                    "is_cancelled": bool(v_obj.is_cancelled),
+                    "is_deleted": bool(v_obj.is_deleted),
+                }
                 v_obj.master_id = vp.master_id
                 v_obj.alter_id = max(v_obj.alter_id, vp.alter_id)
                 v_obj.voucher_date = vp.voucher_date
@@ -747,7 +783,7 @@ class TallyRepository:
                     existing_ids_to_clear.append(v_obj.id)
                     updated_existing_objs.append(v_obj)
 
-            voucher_objs.append((vp, v_obj))
+            voucher_objs.append((vp, v_obj, prev_snapshot, base_vtype, total_amount))
 
         self.session.flush()  # 1st batched flush: assigns v_obj.id for new vouchers
 
@@ -776,7 +812,10 @@ class TallyRepository:
                 self.session.expire(v_obj, ["ledger_entries", "inventory_entries"])
 
         # Pass 2: Insert all Ledger Entries, Bill Allocations & Inventory Entries in bulk (0 lazy loads!)
-        for vp, v_obj in voucher_objs:
+        for vp, v_obj, prev_snapshot, base_vtype, total_amount in voucher_objs:
+            event_accounts: list[dict[str, Any]] = []
+            event_products_agg: dict[tuple[str, Optional[str]], dict[str, Any]] = {}
+
             for le in vp.ledger_entries:
                 lname = _clean_name(le.ledger_name)
                 if not lname:
@@ -797,6 +836,17 @@ class TallyRepository:
                 amt = Decimal(le.amount).quantize(Decimal("0.01"))
                 dr_amt = abs(amt) if amt < 0 else Decimal("0.00")
                 cr_amt = abs(amt) if amt > 0 else Decimal("0.00")
+
+                if capture_live_events and amt != Decimal("0.00"):
+                    event_accounts.append(
+                        {
+                            "ledger_name": l_obj.name,
+                            "side": "Dr" if amt < 0 else "Cr",
+                            "amount": float(abs(amt)),
+                            "group": l_obj.primary_group or l_obj.parent_group_name or "Ledger",
+                            "statement": "Profit & Loss" if bool(l_obj.is_revenue) else "Balance Sheet",
+                        }
+                    )
 
                 vle = VoucherLedgerEntry(
                     company_id=company.id,
@@ -843,6 +893,7 @@ class TallyRepository:
                 if not iname:
                     continue
                 si_obj = items_by_name.get(iname.lower())
+                unit_val = ie.unit or (si_obj.base_unit if si_obj else None)
                 vie = VoucherInventoryEntry(
                     company_id=company.id,
                     voucher_id=v_obj.id,
@@ -853,16 +904,103 @@ class TallyRepository:
                     batch_name=ie.batch_name,
                     is_inward=ie.is_inward,
                     quantity=ie.quantity,
-                    unit=ie.unit or (si_obj.base_unit if si_obj else None),
+                    unit=unit_val,
                     rate=ie.rate,
                     amount=ie.amount,
                     discount_pct=ie.discount_pct,
                 )
                 self.session.add(vie)
 
+                if capture_live_events:
+                    pkey = (iname, unit_val)
+                    if pkey not in event_products_agg:
+                        event_products_agg[pkey] = {
+                            "item_name": iname,
+                            "unit": unit_val,
+                            "qty": Decimal("0"),
+                            "amt": Decimal("0"),
+                        }
+                    event_products_agg[pkey]["qty"] += abs(Decimal(str(ie.quantity or 0)))
+                    event_products_agg[pkey]["amt"] += abs(Decimal(str(ie.amount or 0)))
+
+            # Build real-time event for newly created, edited, or cancelled accounting vouchers
+            if capture_live_events:
+                is_non_acct = (
+                    vp.is_optional
+                    or vp.is_postdated
+                    or (base_vtype or "").strip().lower() in NON_ACCOUNTING_VOUCHER_TYPES_LOWER
+                )
+                if not is_non_acct:
+                    is_sales = (base_vtype or "").strip().lower() == "sales"
+                    action: Optional[str] = None
+                    changes: list[str] = []
+                    old_amount_val: Optional[float] = None
+
+                    if prev_snapshot is None or prev_snapshot["is_deleted"]:
+                        if not vp.is_cancelled:
+                            action = "new_billing" if is_sales else "new_entry"
+                    else:
+                        # Skip duplicate re-sends of the exact same alter_id
+                        if int(vp.alter_id or 0) > prev_snapshot["alter_id"]:
+                            if not prev_snapshot["is_cancelled"] and vp.is_cancelled:
+                                action = "cancelled"
+                            elif not vp.is_cancelled:
+                                action = "edited_billing" if is_sales else "edited_entry"
+                                old_amt = prev_snapshot["total_amount"]
+                                old_amount_val = float(old_amt)
+                                if old_amt != total_amount:
+                                    changes.append("amount")
+                                if (prev_snapshot["party"] or "") != (vp.party_ledger_name or ""):
+                                    changes.append(
+                                        f"Party: {prev_snapshot['party'] or '—'} → {vp.party_ledger_name or '—'}"
+                                    )
+                                if (prev_snapshot["voucher_type"] or "") != (vp.voucher_type or ""):
+                                    changes.append(
+                                        f"Type: {prev_snapshot['voucher_type']} → {vp.voucher_type}"
+                                    )
+                                if prev_snapshot["voucher_date"] != vp.voucher_date:
+                                    changes.append(
+                                        f"Date: {prev_snapshot['voucher_date'].isoformat()} → {vp.voucher_date.isoformat()}"
+                                    )
+                                if (prev_snapshot["voucher_number"] or "") != (vp.voucher_number or ""):
+                                    changes.append(
+                                        f"No: {prev_snapshot['voucher_number'] or '—'} → {vp.voucher_number or '—'}"
+                                    )
+
+                    if action is not None:
+                        live_events.append(
+                            {
+                                "action": action,
+                                "company_name": company.name,
+                                "currency_symbol": company.currency_symbol or "₹",
+                                "voucher_guid": vp.guid,
+                                "alter_id": int(vp.alter_id or 0),
+                                "voucher_date": vp.voucher_date.isoformat(),
+                                "voucher_type": vp.voucher_type,
+                                "base_voucher_type": base_vtype,
+                                "voucher_number": vp.voucher_number,
+                                "party": vp.party_ledger_name,
+                                "amount": float(total_amount),
+                                "old_amount": old_amount_val,
+                                "changes": changes,
+                                "products": [
+                                    {
+                                        "item_name": p["item_name"],
+                                        "quantity": float(p["qty"]),
+                                        "unit": p["unit"],
+                                        "amount": float(p["amt"]),
+                                    }
+                                    for p in event_products_agg.values()
+                                ],
+                                "accounts": event_accounts,
+                                "narration": (vp.narration or "").strip() or None,
+                            }
+                        )
+
             processed += 1
 
         self.session.flush()  # 2nd batched flush: inserts all entries & bills in bulk
+        self.last_voucher_events = live_events
 
         # Only advance last_vch_alter_id when checkpointing (prevents interrupted initial sync from skipping weeks!)
         if payload.advance_checkpoint:
@@ -886,6 +1024,7 @@ class TallyRepository:
 
     def reconcile_vouchers(self, payload: ReconcileVouchersRequest) -> tuple[Company, int, list[str]]:
         """Mark vouchers deleted in Tally as soft-deleted AND report Tally GUIDs missing from cloud DB."""
+        self.last_voucher_events = []
         company = self.get_company_by_guid(payload.company_guid)
         if company is None:
             raise ValueError(f"Unknown company_guid '{payload.company_guid}'.")
@@ -919,12 +1058,44 @@ class TallyRepository:
 
         db_active_guids: set[str] = set()
         deleted_count = 0
+        deleted_events: list[dict[str, Any]] = []
         for v in db_rows:
             if v.guid not in active_set:
                 v.is_deleted = True
                 deleted_count += 1
+                is_non_acct = (
+                    v.is_optional
+                    or v.is_postdated
+                    or v.is_cancelled
+                    or (v.base_voucher_type or "").strip().lower() in NON_ACCOUNTING_VOUCHER_TYPES_LOWER
+                )
+                if not is_non_acct:
+                    deleted_events.append(
+                        {
+                            "action": "deleted",
+                            "company_name": company.name,
+                            "currency_symbol": company.currency_symbol or "₹",
+                            "voucher_guid": v.guid,
+                            "alter_id": int(v.alter_id or 0),
+                            "voucher_date": v.voucher_date.isoformat(),
+                            "voucher_type": v.voucher_type,
+                            "base_voucher_type": v.base_voucher_type,
+                            "voucher_number": v.voucher_number,
+                            "party": v.party_ledger_name,
+                            "amount": float(Decimal(str(v.total_amount or 0))),
+                            "old_amount": None,
+                            "changes": [],
+                            "products": [],
+                            "accounts": [],
+                            "narration": (v.narration or "").strip() or None,
+                        }
+                    )
             else:
                 db_active_guids.add(v.guid)
+
+        # Only fire live deletion alerts for normal manual deletions (<=20); suppress massive cleanup wipes
+        if 1 <= len(deleted_events) <= 20:
+            self.last_voucher_events = deleted_events
 
         # Any active Tally GUID absent from our active DB rows MUST be fetched to self-heal!
         missing_guids = sorted(active_set - db_active_guids)
@@ -1024,6 +1195,7 @@ class TallyRepository:
             pref = NotificationPreference(
                 telegram_user_id=telegram_user_id,
                 enabled=True,
+                live_alerts_enabled=True,
                 notify_time_ist=default_time_ist,
                 last_sent_date=None,
             )
@@ -1036,12 +1208,15 @@ class TallyRepository:
         telegram_user_id: int,
         *,
         enabled: Optional[bool] = None,
+        live_alerts_enabled: Optional[bool] = None,
         notify_time_ist: Optional[str] = None,
         last_sent_date: Optional[date] = None,
     ) -> NotificationPreference:
         pref = self.get_or_create_notification_pref(telegram_user_id)
         if enabled is not None:
             pref.enabled = enabled
+        if live_alerts_enabled is not None:
+            pref.live_alerts_enabled = live_alerts_enabled
         if notify_time_ist is not None:
             pref.notify_time_ist = notify_time_ist
         if last_sent_date is not None:
