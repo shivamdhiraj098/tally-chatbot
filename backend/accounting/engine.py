@@ -329,7 +329,7 @@ class TallyAccountingEngine:
     def get_cash_and_bank_balances(
         self, company_query: Optional[str] = None, as_of_date: Optional[date] = None
     ) -> dict[str, Any]:
-        as_of = as_of_date or date.today()
+        as_of = as_of_date or self.today_local()
 
         if company_query and company_query.strip().lower() not in ("", "all", "consolidated"):
             comp, err = self.resolve_company(company_query)
@@ -1323,16 +1323,21 @@ class TallyAccountingEngine:
             return {"error": err}
 
         if from_date is None and to_date is None:
-            # Default to the latest voucher date in the company so owners always see the latest day's activity
-            latest = self.session.execute(
-                select(func.max(Voucher.voucher_date)).where(
-                    _valid_voucher_filter(comp.id)
+            # Default to the latest voucher date (matching voucher_type if filtered) so owners always see real entries
+            latest_q = select(func.max(Voucher.voucher_date)).where(_valid_voucher_filter(comp.id))
+            if voucher_type:
+                vt_low = voucher_type.strip().lower()
+                latest_q = latest_q.where(
+                    or_(
+                        func.lower(Voucher.voucher_type) == vt_low,
+                        func.lower(Voucher.base_voucher_type) == vt_low,
+                    )
                 )
-            ).scalar_one()
-            start_dt = latest or date.today()
+            latest = self.session.execute(latest_q).scalar_one()
+            start_dt = latest or self.today_local()
             end_dt = start_dt
         else:
-            start_dt = from_date or to_date or date.today()
+            start_dt = from_date or to_date or self.today_local()
             end_dt = to_date or start_dt
 
         sym = comp.currency_symbol
@@ -1515,7 +1520,7 @@ class TallyAccountingEngine:
         )
 
         vch_ids = [v.id for v in vouchers]
-        items_by_vch: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        items_by_vch_agg: dict[int, dict[tuple[str, Optional[str]], dict[str, Any]]] = defaultdict(dict)
         product_agg: dict[tuple[str, Optional[str]], dict[str, Any]] = defaultdict(
             lambda: {"qty": ZERO, "amt": ZERO, "vch_ids": set()}
         )
@@ -1534,22 +1539,38 @@ class TallyAccountingEngine:
                 .order_by(VoucherInventoryEntry.id.asc())
             ).all()
             for r in inv_rows:
+                vid = int(r.voucher_id)
                 qty = abs(_d(r.quantity))
                 amt = abs(_d(r.amount))
-                items_by_vch[int(r.voucher_id)].append(
-                    {
-                        "item_name": r.stock_item_name,
-                        "quantity": float(qty),
-                        "unit": r.unit,
-                        "rate": float(abs(_d(r.rate))),
-                        "amount": float(amt),
-                        "formatted": format_inr(amt, sym),
-                    }
-                )
                 pkey = (r.stock_item_name, r.unit)
+                # Aggregate multiple line items of the same product on the same bill (e.g. Cultivators 20+16 -> 36 PCS)
+                if pkey not in items_by_vch_agg[vid]:
+                    items_by_vch_agg[vid][pkey] = {
+                        "item_name": r.stock_item_name,
+                        "unit": r.unit,
+                        "qty": ZERO,
+                        "amt": ZERO,
+                    }
+                items_by_vch_agg[vid][pkey]["qty"] += qty
+                items_by_vch_agg[vid][pkey]["amt"] += amt
+
                 product_agg[pkey]["qty"] += qty
                 product_agg[pkey]["amt"] += amt
-                product_agg[pkey]["vch_ids"].add(int(r.voucher_id))
+                product_agg[pkey]["vch_ids"].add(vid)
+
+        items_by_vch: dict[int, list[dict[str, Any]]] = {}
+        for vid, pmap in items_by_vch_agg.items():
+            items_by_vch[vid] = [
+                {
+                    "item_name": entry["item_name"],
+                    "quantity": float(entry["qty"]),
+                    "unit": entry["unit"],
+                    "rate": float(entry["amt"] / entry["qty"]) if entry["qty"] > ZERO else 0.0,
+                    "amount": float(entry["amt"]),
+                    "formatted": format_inr(entry["amt"], sym),
+                }
+                for entry in pmap.values()
+            ]
 
         grand_total = ZERO
         total_product_qty = ZERO
@@ -1759,7 +1780,7 @@ class TallyAccountingEngine:
     # 11. Multi-Company Executive Overview
     # ------------------------------------------------------------------
     def get_multi_company_overview(self, as_of_date: Optional[date] = None) -> dict[str, Any]:
-        as_of = as_of_date or date.today()
+        as_of = as_of_date or self.today_local()
         fy_start, _ = get_indian_fy(as_of, self.settings.fy_start_month, self.settings.fy_start_day)
         companies = list(
             self.session.execute(

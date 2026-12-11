@@ -196,6 +196,10 @@ def build_gemini_tools() -> list[types.Tool]:
                         type=types.Type.STRING,
                         description="'month', 'party', or 'item'. Defaults to 'month'.",
                     ),
+                    "limit": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Optional max rows to return (e.g. 10 for top 10 customers/products; default 25).",
+                    ),
                 },
                 required=["company_name", "mode"],
             ),
@@ -203,7 +207,8 @@ def build_gemini_tools() -> list[types.Tool]:
         types.FunctionDeclaration(
             name="get_daybook",
             description=(
-                "Get Daybook vouchers for a specific date or date range (defaults to the latest date with entries). "
+                "Get Daybook vouchers for a specific date or date range (defaults to the latest date with matching entries). "
+                "To get 'last N receipts' or 'last N payments', pass voucher_type='Receipt' or 'Payment' with from_date=<FY start>, to_date=<today>, limit=N. "
                 "Returns total entries, voucher types, AND for each voucher: affected ledger accounts (Dr/Cr), "
                 "Account Groups, Financial Statement format ('Balance Sheet' vs 'Profit & Loss'), and product items. "
                 "Use whenever asked 'how many entries made today and in which account/format'."
@@ -214,7 +219,8 @@ def build_gemini_tools() -> list[types.Tool]:
                     "company_name": s_str,
                     "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
                     "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
-                    "voucher_type": types.Schema(type=types.Type.STRING, description="Optional voucher type filter."),
+                    "voucher_type": types.Schema(type=types.Type.STRING, description="Optional voucher type filter (e.g. Sales, Purchase, Receipt, Payment, Contra, Journal)."),
+                    "limit": types.Schema(type=types.Type.INTEGER, description="Optional max recent vouchers to return (default 50)."),
                 },
                 required=["company_name"],
             ),
@@ -301,7 +307,7 @@ def build_gemini_tools() -> list[types.Tool]:
                 "directly to the Telegram reply. Use whenever the user asks for a PDF ('in pdf', 'pdf bhejo', "
                 "'export pdf') OR asks for a complete/full list that has too many rows for a single chat message "
                 "(e.g. 'all 86 debtors', 'full ledger statement', 'all stock items', 'full daybook'). "
-                "report_type options: 'receivables', 'payables', 'ledger', 'pnl', 'balance_sheet', 'trial_balance', "
+                "report_type options: 'daily_billing', 'receivables', 'payables', 'ledger', 'pnl', 'balance_sheet', 'trial_balance', "
                 "'cash_bank', 'sales', 'purchase', 'daybook', 'stock', 'gst', 'overview'."
             ),
             parameters=types.Schema(
@@ -310,7 +316,7 @@ def build_gemini_tools() -> list[types.Tool]:
                     "report_type": types.Schema(
                         type=types.Type.STRING,
                         description=(
-                            "One of: receivables, payables, ledger, pnl, balance_sheet, trial_balance, "
+                            "One of: daily_billing, receivables, payables, ledger, pnl, balance_sheet, trial_balance, "
                             "cash_bank, sales, purchase, daybook, stock, gst, overview"
                         ),
                     ),
@@ -335,10 +341,16 @@ def build_gemini_tools() -> list[types.Tool]:
             name="run_safe_readonly_sql",
             description=(
                 "Fallback tool ONLY when none of the specialized accounting tools can answer a custom analytical "
-                "or cross-company query. Executes a strictly read-only SELECT query (default max 50 rows, up to 500 when exporting full lists). "
-                "Tables: companies, account_groups, ledgers, vouchers (filter is_deleted=false AND is_cancelled=false "
-                "AND is_optional=false), voucher_ledger_entries (amount<0 is Dr, amount>0 is Cr; also debit_amount, "
-                "credit_amount), bill_allocations, stock_items, voucher_inventory_entries."
+                "or cross-company query. Executes a strictly read-only SELECT query (PostgreSQL syntax; default max 50 rows, up to 500 when exporting full lists). "
+                "Exact tables & columns: "
+                "companies(id, name, is_active); "
+                "ledgers(id, company_id, name, name_lower, primary_group, parent_group_name, opening_balance, is_revenue, is_debtor, is_creditor, is_cash, is_bank); "
+                "vouchers(id, company_id, voucher_date, voucher_type, base_voucher_type, voucher_number, party_ledger_name, total_amount, narration, is_deleted, is_cancelled, is_optional, is_postdated) "
+                "— ALWAYS filter vouchers with: is_deleted=false AND is_cancelled=false AND is_optional=false AND is_postdated=false AND base_voucher_type NOT IN ('Memo','Sales Order','Purchase Order','Delivery Note','Receipt Note','Reversing Journal'); "
+                "voucher_ledger_entries(id, voucher_id, ledger_id, ledger_name, amount, debit_amount, credit_amount) [amount<0 is Dr, amount>0 is Cr]; "
+                "voucher_inventory_entries(id, voucher_id, stock_item_name, quantity, unit, rate, amount); "
+                "bill_allocations(id, voucher_id, ledger_id, bill_name, amount, voucher_date, due_date); "
+                "stock_items(id, company_id, name, parent_name, base_unit, closing_qty, closing_value)."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -453,6 +465,7 @@ def execute_tool(
                 from_date=_opt_date(args.get("from_date")),
                 to_date=_opt_date(args.get("to_date")),
                 group_by=str(args.get("group_by") or "month"),
+                limit=int(args.get("limit") or 25),
             )
         if tool_name == "get_daybook":
             return engine.get_daybook(
@@ -460,6 +473,7 @@ def execute_tool(
                 from_date=_opt_date(args.get("from_date")),
                 to_date=_opt_date(args.get("to_date")),
                 voucher_type=args.get("voucher_type"),
+                limit=int(args.get("limit") or 50),
             )
         if tool_name == "get_daily_billing":
             return engine.get_daily_billing(

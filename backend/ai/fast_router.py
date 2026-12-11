@@ -25,12 +25,33 @@ from backend.visuals.charts import generate_visual_by_type
 from backend.visuals.pdf_reports import generate_pdf_by_type
 from shared.formatting import format_inr_short
 
-# Queries with analytical reasoning words should go to Gemini AI instead of the fast router
+# Queries with analytical reasoning, specific months/dates, breakdowns, or specific voucher/expense filters
+# MUST pass through to Gemini AI instead of being hijacked by generic FY fast-router templates.
 _COMPLEX_QUERY_RE = re.compile(
     r"\b(why|compare|comparison|versus|vs\.?|difference|explain|analyze|analyse|"
     r"reason|forecast|predict|growth|percentage\s+change|kyun|kyon|kaise|antar|tulna|"
     r"between\s+\w+\s+and|more\s+than|less\s+than|greater\s+than|above\s+\d|below\s+\d|"
-    r"highest\s+month|lowest\s+month)\b",
+    r"highest|lowest|top\s+\d+|bottom\s+\d+|last\s+\d+|best\s+selling|most\s+sold|"
+    r"product[- ]?wise|item[- ]?wise|party[- ]?wise|customer[- ]?wise|supplier[- ]?wise|month[- ]?wise|"
+    r"january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
+    r"august|aug|september|sep|sept|october|oct|november|nov|december|dec|"
+    r"last\s+month|this\s+month|prev(?:ious)?\s+month|this\s+week|last\s+week|quarter|q[1-4]|"
+    r"received|paid|payment|payments|receipt|receipts|contra|journal|"
+    r"salary|salaries|rent|electricity|freight|diesel|commission|wages|interest)\b",
+    re.IGNORECASE,
+)
+
+# Simple greetings / polite closings handled instantly (0 AI calls, matches user's language)
+_EN_GREETING_RE = re.compile(
+    r"^(hi+|hello+|hey+|good\s+(?:morning|afternoon|evening)|gm|ge|ga)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_HI_GREETING_RE = re.compile(
+    r"^(namaste|namaskar|ram\s+ram|pranam|jai\s+shri\s+ram)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_THANKS_RE = re.compile(
+    r"^(thanks?|thank\s+you|thx|ok|okay|ok\s+thanks?|great|nice|got\s+it|dhanyawad|shukriya)[\s!.,?]*$",
     re.IGNORECASE,
 )
 
@@ -196,15 +217,16 @@ def try_fast_route(
         return None
 
     text_low = raw.lower()
-    if _COMPLEX_QUERY_RE.search(text_low):
-        return None
 
-    wants_pdf = wants_pdf_request(text_low)
-    wants_full = wants_full_list_request(text_low)
-
-    engine = TallyAccountingEngine(session)
-    comp_info = engine.list_companies()
-    if comp_info["company_count"] == 0:
+    # Fast 1-query check for active companies (avoids 6+ SQL queries from list_companies() on every message!)
+    active_companies = list(
+        session.execute(
+            select(Company.name, Company.last_sync_at)
+            .where(Company.is_active.is_(True))
+            .order_by(Company.name)
+        ).all()
+    )
+    if not active_companies:
         db_diag = get_database_diagnostics()
         if os.getenv("RENDER") and not db_diag["persistent"]:
             return (
@@ -218,6 +240,38 @@ def try_fast_route(
             [],
         )
 
+    # Instant zero-AI greeting / polite closing (matches user language & never misfires on fuzzy ledger)
+    comp_label = active_companies[0][0] if len(active_companies) == 1 else f"{len(active_companies)} synced companies"
+    if _EN_GREETING_RE.match(raw):
+        return (
+            f"Hello! I'm your Tally AI Assistant for **{comp_label}**.\n\n"
+            "Ask me anything, for example:\n"
+            "• `todays billing` or `todays entries and accounts`\n"
+            "• `balance sheet`, `profit and loss`, `cash balance`\n"
+            "• `all debtors` or `<party name> ledger`\n"
+            "• Add `pdf` to any query for a full printable PDF, or use `/notify` for daily alerts.",
+            [],
+        )
+    if _HI_GREETING_RE.match(raw):
+        return (
+            f"Namaste! Main aapka Tally AI Assistant hoon (**{comp_label}**).\n\n"
+            "Aap kuch bhi pooch sakte hain:\n"
+            "• `aaj ki billing` ya `aaj ki entry`\n"
+            "• `balance sheet`, `profit and loss`, `cash balance`\n"
+            "• `all debtors` ya kisi party ka khata (`<party name> ledger`)\n"
+            "• Full report ke liye kisi bhi message me `pdf` likh dein!",
+            [],
+        )
+    if _THANKS_RE.match(raw):
+        return ("You're welcome! Ask anytime when you need any Tally report, ledger, or PDF.", [])
+
+    if _COMPLEX_QUERY_RE.search(text_low):
+        return None
+
+    wants_pdf = wants_pdf_request(text_low)
+    wants_full = wants_full_list_request(text_low)
+
+    engine = TallyAccountingEngine(session)
     company_hint = _extract_company_hint(session, text_low)
 
     # ------------------------------------------------------------------
@@ -491,23 +545,27 @@ def try_fast_route(
                 out.append("• **Format / Statements:** " + " + ".join(parts))
 
             v_lines = []
-            max_show = 4 if detailed_accts else 5
+            max_show = 3 if detailed_accts else 5
             for v in db_data["vouchers"][:max_show]:
                 vno = f" #{v['voucher_number']}" if v.get("voucher_number") else ""
                 if detailed_accts and v.get("accounts"):
                     acct_tags = ", ".join(
-                        f"{a['side']} {a['ledger_name']} [{a['statement']} → {a['group']}]"
+                        f"{a['side']} {a['ledger_name']} [{'P&L' if a['statement'] == 'Profit & Loss' else 'B/S'}]"
                         for a in v["accounts"][:3]
                     )
                     if len(v["accounts"]) > 3:
                         acct_tags += f" +{len(v['accounts']) - 3} more"
-                    v_lines.append(f"• **{v['voucher_type']}{vno}** ({v['formatted']}): {acct_tags}")
+                    v_lines.append(f"• **{v['voucher_type']}{vno}** ({format_inr_short(v['amount'])}): {acct_tags}")
                 else:
                     v_lines.append(
                         f"• {v['voucher_type']} | {v.get('party') or v.get('narration') or '—'}: **{v['formatted']}**"
                     )
             if v_lines:
                 out.append("\n" + "\n".join(v_lines))
+            if db_data["total_vouchers"] > max_show:
+                out.append(
+                    f"_Showing {max_show} of {db_data['total_vouchers']} entries — reply \"daybook pdf\" for all._"
+                )
             out.append(f"\n_Data as of: {db_data.get('last_sync_at') or 'N/A'}_")
             return out
 

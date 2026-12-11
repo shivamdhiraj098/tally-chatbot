@@ -61,25 +61,29 @@ def _get_company_context_line(session: Session) -> str:
     return f"Synced companies ({len(companies)}): " + ", ".join(parts)
 
 
-def _build_system_instruction(company_context: str) -> str:
-    today = date.today()
+def _build_system_instruction(company_context: str, today: Optional[date] = None) -> str:
+    today = today or date.today()
     fy_start, fy_end = get_indian_fy(today)
     return f"""You are a fast, accurate Indian Business Financial Assistant connected read-only to the owner's TallyPrime database.
 
-Today's date: {today.isoformat()}
+Today's date (IST): {today.isoformat()}
 Current Indian Financial Year: {fy_label(today)} ({fy_start.isoformat()} to {fy_end.isoformat()})
 {company_context}
 
 STRICT RULES:
 1. ZERO HALLUCINATION: NEVER guess or invent any financial figure, balance, party name, or date. Always call the matching tool directly (do NOT call `list_companies` first since synced companies are already listed above!).
-2. ONE SINGLE DIRECT CALL: Call the exact tool for the question in 1 step (e.g., `get_daily_billing`, `get_daybook`, `get_outstanding_bills`, `get_ledger_statement`, `get_cash_and_bank_balances`, `get_profit_and_loss`, `get_balance_sheet`, `get_sales_purchase_summary`, `get_stock_summary`, `get_gst_summary`).
-   - For daily billing questions ("today's billing", "how many bills today", "billing with product name"): call `get_daily_billing` and report exact bill count, total billing value, total products/units billed, and product name(s) per bill. If today has 0 bills, state that clearly.
-   - For daily entry + account/format questions ("how many entries made today and in which account/format"): call `get_daybook` and report exact entry count, voucher types, and for each entry list the affected ledger accounts + whether each hits **Balance Sheet** (e.g., Sundry Debtors, Cash-in-Hand, Bank, Duties & Taxes) or **Profit & Loss** (e.g., Sales Accounts, Purchases, Indirect Expenses).
+2. ONE SINGLE DIRECT CALL: Call the exact tool for the question in 1 step:
+   - Daily billing ("today's billing", "how many bills today", "billing with product name"): call `get_daily_billing` and report exact bill count, total billing value, total products/units billed, and product name(s) per bill. If today has 0 bills, state that clearly.
+   - Daily entries + account/format ("how many entries made today and in which account/format"): call `get_daybook` and report exact entry count, voucher types, and affected ledger accounts + whether each hits **Balance Sheet** or **Profit & Loss**.
+   - Top customers / suppliers / products ("top 10 customers", "product wise sales", "top suppliers"): call `get_sales_purchase_summary(mode='sales'|'purchase', group_by='party'|'item', limit=10)` in 1 call!
+   - Last N receipts / payments / vouchers ("last 5 receipts", "recent payments"): call `get_daybook(voucher_type='Receipt'|'Payment', from_date='{fy_start.isoformat()}', to_date='{today.isoformat()}', limit=10)` in 1 call!
+   - Specific expense category ("salary paid this year", "rent expenses", "electricity"): call `get_profit_and_loss` (which includes top expenses) OR `get_ledger_statement(ledger_name=...)` OR a single `run_safe_readonly_sql` summing `ledgers` matching `name_lower LIKE '%salary%'`.
+   - Monthly/date-range reports ("October sales", "November 2026 expenses", "cash received in December"): ALWAYS pass exact `from_date` and `to_date`!
 3. VISUAL DASHBOARD & PDF REPORTS:
    - For normal concise answers, our system AUTOMATICALLY attaches the matching PNG visual dashboard — do NOT call `generate_dashboard_chart` unless the user asks for a specific chart type.
    - Whenever the user explicitly asks for a **PDF** ("in pdf", "pdf format", "pdf bhejo", "export pdf") OR asks for a **full/complete long list** (>10 parties/items/entries that won't fit in one chat message), call `generate_pdf_report` directly (or `run_safe_readonly_sql` with `max_rows=500` for custom filtered lists — our system automatically converts large SQL results to a multi-page PDF!).
 4. ULTRA-CONCISE SINGLE-MESSAGE FORMAT (CRITICAL — MUST STAY UNDER 750 CHARACTERS):
-   - Reply in the same language the user writes in (simple English, Hindi, or Hinglish).
+   - Match the user's exact language: if they write in English, reply strictly in English; if they write in Hindi or Hinglish, reply in Hindi/Hinglish.
    - Answer ONLY what was asked in 3–6 crisp lines (so it fits neatly as a single Telegram photo or PDF caption).
    - NEVER paste 20–80 rows into chat text; give the headline total + top 3–5 highlights and attach the PDF for complete lists!
    - Use Indian Rupee formatting (₹12,45,670 / ₹12.46 Lakh / ₹1.25 Cr).
@@ -212,7 +216,7 @@ def _auto_render_pdf_for_tools(
                 "get_trial_balance": "trial_balance",
                 "get_cash_and_bank_balances": "cash_bank",
                 "get_daybook": "daybook",
-                "get_daily_billing": "daybook",
+                "get_daily_billing": "daily_billing",
                 "get_stock_summary": "stock",
                 "get_gst_summary": "gst",
                 "get_multi_company_overview": "overview",
@@ -292,7 +296,7 @@ def _condense_caption_for_pdf(text: str, max_len: int = 760) -> str:
 class TallyAIAgent:
     """Fast multi-turn Gemini tool-calling agent with automatic PNG visual dashboards."""
 
-    def __init__(self, max_history_turns: int = 4, max_tool_rounds: int = 3):
+    def __init__(self, max_history_turns: int = 4, max_tool_rounds: int = 5):
         self.settings = get_settings()
         self.max_history_turns = max_history_turns
         self.max_tool_rounds = max_tool_rounds
@@ -315,6 +319,7 @@ class TallyAIAgent:
         self,
         contents: list[types.Content],
         system_instruction: str,
+        allow_tools: bool = True,
     ) -> types.GenerateContentResponse:
         assert self._client is not None
         candidates = [
@@ -330,16 +335,17 @@ class TallyAIAgent:
             if m and m not in models_to_try:
                 models_to_try.append(m)
 
+        tool_list = self._tools if allow_tools else None
         # Disable slow thinking tokens where supported; always fall back cleanly to plain_config on any 400
         fast_config = types.GenerateContentConfig(
             system_instruction=system_instruction,
-            tools=self._tools,
+            tools=tool_list,
             temperature=0.0,
             thinking_config=types.ThinkingConfig(thinking_budget=0),
         )
         plain_config = types.GenerateContentConfig(
             system_instruction=system_instruction,
-            tools=self._tools,
+            tools=tool_list,
             temperature=0.0,
         )
 
@@ -409,7 +415,8 @@ class TallyAIAgent:
             )
 
         company_context = _get_company_context_line(session)
-        system_instruction = _build_system_instruction(company_context)
+        today_ist = TallyAccountingEngine(session).today_local()
+        system_instruction = _build_system_instruction(company_context, today=today_ist)
 
         history = list(self._histories[session_key])
         user_content = types.Content(
@@ -451,10 +458,20 @@ class TallyAIAgent:
 
             working_contents.append(types.Content(role="user", parts=tool_response_parts))
         else:
-            final_text = (
-                "I fetched your accounting data, please ask a more specific question "
-                "(e.g. a single report or party name)."
-            )
+            # Never discard fetched tool data: force one final answer-only synthesis turn (no tools)
+            try:
+                synth_resp = self._call_gemini_with_fallback(
+                    working_contents, system_instruction, allow_tools=False
+                )
+                final_text = (synth_resp.text or "").strip()
+            except Exception:
+                logger.warning("Final synthesis turn failed after %d tool rounds", self.max_tool_rounds)
+                final_text = ""
+            if not final_text:
+                final_text = (
+                    "I fetched your accounting data, please ask a more specific question "
+                    "(e.g. a single report or party name)."
+                )
 
         has_pdf = any(b.startswith(PDF_MAGIC) for b, _ in media_out)
         sql_overflow = any(

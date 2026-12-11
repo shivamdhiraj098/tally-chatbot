@@ -18,6 +18,7 @@ import re
 from datetime import date, datetime
 from functools import lru_cache
 from typing import Any, Optional, Sequence
+from zoneinfo import ZoneInfo
 
 from fpdf import FPDF
 from fpdf.fonts import FontFace
@@ -107,7 +108,7 @@ def make_pdf_filename(
     parts.append(_clean_slug(report_slug, 20))
     if extra:
         parts.append(_clean_slug(extra, 22))
-    parts.append(date.today().isoformat())
+    parts.append(datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat())
     return "_".join(p for p in parts if p) + ".pdf"
 
 
@@ -125,7 +126,7 @@ class TallyPDF(FPDF):
         self.report_title = _safe_text(title, 90)
         self.report_subtitle = _safe_text(subtitle, 120)
         self.sync_ts = _safe_text(sync_ts or "N/A", 60)
-        self.generated_on = datetime.now().strftime("%d-%b-%Y %H:%M")
+        self.generated_on = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d-%b-%Y %H:%M IST")
 
         reg_path, bold_path = _resolve_dejavu_fonts()
         self.add_font("DejaVu", "", reg_path)

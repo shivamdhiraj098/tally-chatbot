@@ -141,15 +141,15 @@ class TallyTelegramBot:
             return
         msg = (
             "Welcome to your Multi-Company Tally AI Assistant!\n\n"
-            "Ask me anything in plain English about any of your companies — 24/7, even when office Tally is turned off.\n\n"
+            "Ask me anything in plain English or Hinglish about your Tally data — 24/7, even when office Tally is turned off.\n\n"
             "Example questions:\n"
-            "• How much total cash & bank balance do we have across all companies?\n"
-            "• What is Bharat Steel's Profit & Loss this year?\n"
-            "• Show Balance Sheet of Shree Ganesh Agro\n"
-            "• Who owes Bharat Steel money overdue by more than 30 days?\n"
-            "• Show Sharma Infrastructure's ledger statement\n"
-            "• Compare monthly sales of Bharat Steel\n"
-            "• What is our GST summary for Bharat Steel?\n\n"
+            "• Today's billing (with product names) / How many bills today?\n"
+            "• How many entries made today and in which account?\n"
+            "• Cash & bank balance / Profit & Loss / Balance Sheet / Trial Balance\n"
+            "• All debtors (or debtors overdue more than 30 days)\n"
+            "• <Party name> ledger (or add 'pdf' for full statement)\n"
+            "• October sales / Product wise sales / Top 10 customers / Last 5 receipts\n"
+            "• GST summary / Stock summary\n\n"
             "Visual Dashboards (Instant PNG Images):\n"
             "/dashboard [company] — Full CEO visual dashboard\n"
             "/saleschart [company] — Monthly Sales vs Purchases & top customers\n"
@@ -337,7 +337,13 @@ class TallyTelegramBot:
             if not items:
                 await self._send_html_text(update, "No synced Tally companies found yet.")
                 return
-            await deliver_digest_to_user(context.bot, update.effective_chat.id, items)
+            ok = await deliver_digest_to_user(context.bot, update.effective_chat.id, items)
+            if not ok:
+                await self._send_html_text(
+                    update,
+                    "Could not deliver the digest right now due to a Telegram API error. Please try `/notify now` again in a moment.",
+                )
+                return
             if not use_latest and all(i["kind"] == "zero_day" for i in items):
                 await self._send_html_text(
                     update,
@@ -368,18 +374,19 @@ class TallyTelegramBot:
     async def _send_html_text(self, update: Update, text: str) -> None:
         if not update.effective_message:
             return
-        html_text = markdown_to_telegram_html(text)
-        try:
-            await update.effective_message.reply_text(
-                html_text[:MAX_TG_MESSAGE_LEN],
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
-        except BadRequest:
-            await update.effective_message.reply_text(
-                text[:MAX_TG_MESSAGE_LEN],
-                disable_web_page_preview=True,
-            )
+        for chunk in split_telegram_message(text, max_len=3600):
+            html_chunk = markdown_to_telegram_html(chunk)
+            try:
+                await update.effective_message.reply_text(
+                    html_chunk[:MAX_TG_MESSAGE_LEN],
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except BadRequest:
+                await update.effective_message.reply_text(
+                    chunk[:MAX_TG_MESSAGE_LEN],
+                    disable_web_page_preview=True,
+                )
 
     async def _send_single_photo(self, update: Update, png_bytes: bytes, caption: str, filename: str = "dashboard.png") -> None:
         """Send strictly ONE Telegram message: high-res PNG dashboard + clean HTML caption."""
@@ -443,6 +450,7 @@ class TallyTelegramBot:
         if not context.args:
             guide = (
                 "**PDF Report Generator** (Zero-AI, Instant, Full Data):\n\n"
+                "• `/pdf billing` — Today's billing & product register PDF\n"
                 "• `/pdf debtors` — Complete list of ALL Sundry Debtors + ageing\n"
                 "• `/pdf creditors` — Complete list of ALL Sundry Creditors\n"
                 "• `/pdf ledger <party name>` — Complete chronological party ledger\n"

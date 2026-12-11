@@ -133,3 +133,54 @@ def test_daily_billing_and_entries_by_account_format(single_company_session):
     assert "get_daily_billing" in tool_names
     t_res = execute_tool(single_company_session, "get_daily_billing", {"company_name": "Bharat Steel"})
     assert t_res["bill_count"] >= 1
+
+
+@pytest.mark.parametrize(
+    "specific_query",
+    [
+        "October sales",
+        "November 2026 expenses",
+        "product wise sales",
+        "how much cash received in december",
+        "salary paid this year",
+        "top 10 customers",
+        "last 5 receipts",
+    ],
+)
+def test_specific_date_breakdown_and_expense_queries_pass_to_gemini(
+    single_company_session, specific_query
+):
+    """Fast router must NOT hijack month-filtered, breakdown, or specific expense/receipt queries."""
+    assert try_fast_route(single_company_session, specific_query) is None
+
+
+def test_greetings_language_match_and_daybook_voucher_type_and_caption_limit(single_company_session):
+    from backend.accounting.engine import TallyAccountingEngine
+
+    # English greeting replies in English (not Hinglish), Hinglish greeting in Hinglish
+    hi_res = try_fast_route(single_company_session, "hi")
+    assert hi_res is not None
+    assert "hello" in hi_res[0].lower() and "namaste" not in hi_res[0].lower()
+    assert hi_res[1] == []
+
+    nam_res = try_fast_route(single_company_session, "namaste")
+    assert nam_res is not None
+    assert "namaste" in nam_res[0].lower()
+
+    thx_res = try_fast_route(single_company_session, "ok thanks")
+    assert thx_res is not None
+    assert "welcome" in thx_res[0].lower()
+
+    # Daybook filtered by voucher_type without explicit dates finds latest date of THAT voucher type
+    eng = TallyAccountingEngine(single_company_session)
+    pay_db = eng.get_daybook("Bharat Steel", voucher_type="Payment")
+    assert "error" not in pay_db
+    assert pay_db["total_vouchers"] >= 1
+    assert all(v["voucher_type"].lower() == "payment" for v in pay_db["vouchers"])
+
+    # Entries-by-account caption stays cleanly under Telegram's 1024-char photo caption limit
+    ent_res = try_fast_route(
+        single_company_session, "how many entries made today and in which account?"
+    )
+    assert ent_res is not None
+    assert len(ent_res[0]) <= 950
