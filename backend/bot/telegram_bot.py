@@ -25,6 +25,13 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 from backend.accounting.engine import TallyAccountingEngine
 from backend.ai.agent import TallyAIAgent
 from backend.ai.fast_router import try_fast_route
+from backend.bot.notifications import (
+    DEFAULT_NOTIFY_TIME_IST,
+    build_daily_notification_items,
+    deliver_digest_to_user,
+    format_time_12h,
+    parse_notify_time_str,
+)
 from backend.config import get_settings
 from backend.db.engine import get_database_diagnostics, get_db_session, init_db
 from backend.db.repository import TallyRepository
@@ -150,12 +157,19 @@ class TallyTelegramBot:
             "/cashchart [company] — Cash, Bank & OD accounts visual\n"
             "/pnlchart [company] — Profit & Loss & top expenses chart\n\n"
             "Complete Printable PDF Reports (No Row Limits):\n"
+            "/pdf billing — Today's billing & product register PDF\n"
             "/pdf debtors — All debtors & overdue bills PDF\n"
             "/pdf creditors — All creditors & payables PDF\n"
             "/pdf ledger <party> — Full party ledger statement PDF\n"
             "/pdf pnl | bs | tb | cash | sales | purchase | stock | daybook | gst\n"
             "Or simply add \"pdf\" to any message (e.g. \"all debtors pdf\", \"Das tractors pdf\")!\n"
             "Long lists that exceed Telegram's limit also switch to PDF automatically.\n\n"
+            "Daily Automatic Notifications (7:30 PM IST):\n"
+            "/notify — View daily notification status & time\n"
+            "/notify now — Send today's Billing + Entries digest right now\n"
+            "/notify latest — Preview digest using latest active Tally date\n"
+            "/notify 19:30 (or 8:30pm) — Change daily IST time\n"
+            "/notify on | off — Enable or pause daily notifications\n\n"
             "Instant Quick Commands (zero AI wait):\n"
             "/overview — Consolidated CEO snapshot (all companies)\n"
             "/companies — Synced companies & last sync times\n"
@@ -247,6 +261,109 @@ class TallyTelegramBot:
         chat_id = str(update.effective_chat.id) if update.effective_chat else "default"
         self.ai_agent.clear_history(chat_id)
         await self._send(update, "Conversation memory cleared. Ask me a fresh question!")
+
+    async def cmd_notify(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Manage daily Billing + Entries Telegram notifications (/notify [on|off|HH:MM|now|latest])."""
+        if not await self._guard(update):
+            return
+        if not update.effective_user or not update.effective_chat:
+            return
+        uid = update.effective_user.id
+        arg_str = " ".join(context.args).strip() if context.args else ""
+        arg_low = arg_str.lower()
+
+        if not arg_low:
+            def _load_pref():
+                with get_db_session() as session:
+                    p = TallyRepository(session).get_or_create_notification_pref(
+                        uid, default_time_ist=DEFAULT_NOTIFY_TIME_IST
+                    )
+                    return p.enabled, p.notify_time_ist, p.last_sent_date
+
+            enabled, t_ist, last_dt = await asyncio.to_thread(_load_pref)
+            status_lbl = "ON (Active)" if enabled else "OFF (Paused)"
+            msg = (
+                "**Daily Tally Notifications** _(Today's Billing + Today's Entries, Message + PDF)_\n\n"
+                f"• **Status:** **{status_lbl}**\n"
+                f"• **Scheduled Time:** **{format_time_12h(t_ist)}** (`{t_ist}`)\n"
+                f"• **Last Sent:** {last_dt.isoformat() if last_dt else 'Not sent yet'}\n\n"
+                "**Commands:**\n"
+                "• `/notify now` — Send today's Billing + Entries digest right now\n"
+                "• `/notify latest` — Preview full 2-PDF digest using latest active Tally date\n"
+                "• `/notify 19:30` _(or `/notify 8:30pm`)_ — Change daily time (IST)\n"
+                "• `/notify on` / `/notify off` — Enable or pause notifications"
+            )
+            await self._send_html_text(update, msg)
+            return
+
+        if arg_low in ("on", "enable", "start"):
+            def _enable():
+                with get_db_session() as session:
+                    p = TallyRepository(session).update_notification_pref(uid, enabled=True)
+                    return p.notify_time_ist
+
+            t_ist = await asyncio.to_thread(_enable)
+            await self._send_html_text(
+                update,
+                f"Daily notifications **enabled** — you will receive Today's Billing (Msg + PDF) & Today's Entries (Msg + PDF) daily at **{format_time_12h(t_ist)}**.",
+            )
+            return
+
+        if arg_low in ("off", "disable", "stop", "mute"):
+            def _disable():
+                with get_db_session() as session:
+                    TallyRepository(session).update_notification_pref(uid, enabled=False)
+
+            await asyncio.to_thread(_disable)
+            await self._send_html_text(
+                update,
+                "Daily notifications **paused** for your account. Send `/notify on` anytime to re-enable.",
+            )
+            return
+
+        if arg_low in ("now", "test", "send", "latest", "preview"):
+            use_latest = arg_low in ("latest", "preview")
+            await context.bot.send_chat_action(
+                chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_DOCUMENT
+            )
+
+            def _build():
+                with get_db_session() as session:
+                    return build_daily_notification_items(
+                        session, use_latest_active_date=use_latest
+                    )
+
+            items = await asyncio.to_thread(_build)
+            if not items:
+                await self._send_html_text(update, "No synced Tally companies found yet.")
+                return
+            await deliver_digest_to_user(context.bot, update.effective_chat.id, items)
+            if not use_latest and all(i["kind"] == "zero_day" for i in items):
+                await self._send_html_text(
+                    update,
+                    "_Tip: Send `/notify latest` to preview the full 2-PDF notification format using your latest active Tally date!_",
+                )
+            return
+
+        parsed_time = parse_notify_time_str(arg_str)
+        if parsed_time:
+            def _set_time():
+                with get_db_session() as session:
+                    TallyRepository(session).update_notification_pref(
+                        uid, enabled=True, notify_time_ist=parsed_time
+                    )
+
+            await asyncio.to_thread(_set_time)
+            await self._send_html_text(
+                update,
+                f"Daily notification time updated to **{format_time_12h(parsed_time)}** (`{parsed_time}` IST).",
+            )
+            return
+
+        await self._send_html_text(
+            update,
+            "Invalid option. Try `/notify`, `/notify now`, `/notify latest`, `/notify 19:30`, `/notify 8:30pm`, `/notify on`, or `/notify off`.",
+        )
 
     async def _send_html_text(self, update: Update, text: str) -> None:
         if not update.effective_message:
@@ -352,6 +469,7 @@ class TallyTelegramBot:
         full_arg = " ".join(context.args).strip()
 
         direct_types = {
+            "billing", "daily_billing", "bills",
             "debtors", "debtor", "receivables", "receivable", "ageing", "aging", "overdue",
             "creditors", "creditor", "payables", "payable",
             "pnl", "p&l", "profit", "expenses",
@@ -497,6 +615,7 @@ class TallyTelegramBot:
         app.add_handler(CommandHandler("myid", self.cmd_myid))
         app.add_handler(CommandHandler(["start", "help"], self.cmd_start))
         app.add_handler(CommandHandler("pdf", self.cmd_pdf))
+        app.add_handler(CommandHandler("notify", self.cmd_notify))
         app.add_handler(CommandHandler("dashboard", self.cmd_dashboard))
         app.add_handler(CommandHandler("saleschart", self.cmd_saleschart))
         app.add_handler(CommandHandler("ageing", self.cmd_ageing))

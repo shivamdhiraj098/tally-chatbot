@@ -111,6 +111,7 @@ async def lifespan(app: FastAPI):
         logger.info("Database initialized successfully (%s @ %s).", db_diag["backend"], db_diag["host"])
 
     bot_app = None
+    notify_task: Optional[asyncio.Task] = None
     telegram_mode = "disabled"
     settings = get_settings()
     has_token = bool(
@@ -125,10 +126,12 @@ async def lifespan(app: FastAPI):
     app.state.bot_app = None
     app.state.webhook_secret = webhook_secret
     app.state.telegram_mode = telegram_mode
+    app.state.notifications_active = False
     app.state.seen_update_ids = OrderedDict()
     app.state.bg_tasks = set()
 
     if has_token and (webhook_base or settings.run_bot_with_api):
+        from backend.bot.notifications import daily_notification_loop
         from backend.bot.telegram_bot import TallyTelegramBot
 
         bot_app = TallyTelegramBot().build_application()
@@ -157,10 +160,21 @@ async def lifespan(app: FastAPI):
             logger.info("Telegram Bot polling active.")
 
         app.state.telegram_mode = telegram_mode
+        notify_task = asyncio.create_task(
+            daily_notification_loop(bot_app.bot, settings.allowed_telegram_id_set)
+        )
+        app.state.notifications_active = True
 
     try:
         yield
     finally:
+        if notify_task is not None:
+            notify_task.cancel()
+            try:
+                await notify_task
+            except asyncio.CancelledError:
+                pass
+            app.state.notifications_active = False
         if bot_app is not None:
             logger.info("Stopping embedded Telegram Bot...")
             if telegram_mode == "polling" and bot_app.updater:
@@ -202,6 +216,7 @@ def create_app() -> FastAPI:
             "database_persistent": db_diag["persistent"],
             "database_host": db_diag["host"],
             "telegram_mode": getattr(app.state, "telegram_mode", "disabled"),
+            "daily_notifications": "active" if getattr(app.state, "notifications_active", False) else "disabled",
             "companies_synced": info["company_count"],
             "agents": info["sync_agents"],
         }

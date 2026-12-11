@@ -1089,7 +1089,7 @@ def render_sales_purchase_pdf(
 
 
 # ======================================================================
-# 8. Complete Daybook PDF
+# 8. Complete Daybook PDF (with Accounts & Balance Sheet / P&L Format)
 # ======================================================================
 def render_daybook_pdf(
     engine: TallyAccountingEngine,
@@ -1113,19 +1113,22 @@ def render_daybook_pdf(
     vouchers = db.get("vouchers", [])
     total_v = int(db.get("total_vouchers", len(vouchers)))
     total_val = sum(v["amount"] for v in vouchers)
+    stmt_sum = db.get("summary_by_statement") or {}
 
     sub = f"{comp}  |  Date: {db['period']}"
     if voucher_type:
         sub += f"  |  Filter: {voucher_type}"
 
-    pdf = TallyPDF(title="Daybook Voucher Register", subtitle=sub, sync_ts=sync_ts)
+    pdf = TallyPDF(title="Daybook & Entries-by-Account Report", subtitle=sub, sync_ts=sync_ts)
     pdf.add_page()
 
+    stmt_labels = ", ".join(stmt_sum.keys()) if stmt_sum else "—"
     pdf.add_kpi_cards(
         [
-            ("Total Vouchers", str(total_v), db["period"], NAVY),
+            ("Total Entries", str(total_v), db["period"], NAVY),
             ("Total Value", format_inr_short(total_val), format_inr(total_val), BLUE),
             ("Voucher Types", str(len(db.get("summary_by_type", {}))), voucher_type or "All types", GREEN),
+            ("Statements Hit", str(len(stmt_sum)), _safe_text(stmt_labels, 30), AMBER),
         ]
     )
 
@@ -1144,40 +1147,242 @@ def render_daybook_pdf(
             font_size=8.0,
         )
 
-    pdf.add_section_heading(f"All Daybook Entries ({total_v} Vouchers)")
-    if vouchers:
-        v_rows = [
-            [
-                str(i),
-                v["date"],
-                v["voucher_type"],
-                v.get("voucher_number") or "—",
-                _safe_text(v.get("party") or v.get("narration") or "—", 65),
-                v["formatted"],
-            ]
-            for i, v in enumerate(vouchers, start=1)
+    if stmt_sum:
+        pdf.add_section_heading("Financial Statement & Account Group Impact")
+        st_rows = [
+            [st_name, str(info["voucher_count"]), ", ".join(info["groups"])]
+            for st_name, info in stmt_sum.items()
         ]
         pdf.add_styled_table(
-            headers=["#", "Date", "Type", "Vch No", "Party / Narration", "Amount (₹)"],
+            headers=["Statement Format", "Entries", "Account Groups Affected"],
+            rows=st_rows,
+            col_widths=[42, 22, 122],
+            alignments=["LEFT", "CENTER", "LEFT"],
+            font_size=7.8,
+        )
+
+    pdf.add_section_heading(f"All Entries with Affected Accounts ({total_v} Vouchers)")
+    if vouchers:
+        v_rows = []
+        for i, v in enumerate(vouchers, start=1):
+            accts = v.get("accounts") or []
+            if accts:
+                acct_lines = []
+                for a in accts[:5]:
+                    st_short = "P&L" if a["statement"] == "Profit & Loss" else "B/S"
+                    acct_lines.append(f"{a['side']} {a['ledger_name']} ({st_short}: {a['group']})")
+                if len(accts) > 5:
+                    acct_lines.append(f"+{len(accts) - 5} more ledgers")
+                acct_str = "; ".join(acct_lines)
+            else:
+                acct_str = _safe_text(v.get("party") or v.get("narration") or "—", 70)
+            v_rows.append(
+                [
+                    str(i),
+                    v["date"],
+                    v["voucher_type"],
+                    v.get("voucher_number") or "—",
+                    _safe_text(acct_str, 160),
+                    v["formatted"],
+                ]
+            )
+        pdf.add_styled_table(
+            headers=["#", "Date", "Type", "Vch No", "Affected Accounts & Format (B/S / P&L)", "Amount (₹)"],
             rows=v_rows,
-            col_widths=[9, 20, 20, 22, 79, 36],
+            col_widths=[9, 19, 19, 21, 84, 34],
             alignments=["CENTER", "CENTER", "LEFT", "LEFT", "LEFT", "RIGHT"],
             total_row=["", "", "TOTAL", f"{total_v} entries", "", format_inr(total_val)],
-            font_size=7.4,
+            font_size=7.0,
+            padding=(1.6, 1.3, 1.6, 1.3),
         )
     else:
         pdf.set_font("DejaVu", "", 9)
         pdf.cell(0, 8, f"No vouchers recorded for {db['period']}.", new_x="LMARGIN", new_y="NEXT")
 
-    filename = make_pdf_filename(comp, "Daybook")
-    caption = "\n".join(
+    by_type = ", ".join(f"{k}: {v['count']}" for k, v in db.get("summary_by_type", {}).items())
+    stmt_parts = [
+        f"**{st_name}** ({', '.join(info['groups'][:3])})"
+        for st_name, info in stmt_sum.items()
+    ]
+    preview_lines = []
+    for v in vouchers[:4]:
+        vno = f" #{v['voucher_number']}" if v.get("voucher_number") else ""
+        accts = v.get("accounts") or []
+        if accts:
+            tags = ", ".join(
+                f"{a['side']} {a['ledger_name']} [{'P&L' if a['statement'] == 'Profit & Loss' else 'B/S'}]"
+                for a in accts[:2]
+            )
+            preview_lines.append(f"• **{v['voucher_type']}{vno}** ({format_inr_short(v['amount'])}): {tags}")
+        else:
+            preview_lines.append(f"• **{v['voucher_type']}{vno}** | {v.get('party') or '—'}: **{format_inr_short(v['amount'])}**")
+
+    cap_lines = [
+        f"**{comp}** — Daybook & Entries ({db['period']})",
+        f"• **Total Entries:** **{total_v}** ({by_type or 'None'}) | **Value:** **{format_inr_short(total_val)}**",
+    ]
+    if stmt_parts:
+        cap_lines.append("• **Format:** " + " + ".join(stmt_parts))
+    if preview_lines:
+        cap_lines.append("\n" + "\n".join(preview_lines))
+    if total_v > 4:
+        cap_lines.append(f"_Complete list of all {total_v} entries & accounts attached in PDF above._")
+    cap_lines.append(f"\n_Data as of: {sync_ts}_")
+
+    filename = make_pdf_filename(comp, "Daybook_Entries", extra=db["period"] if " " not in db["period"] else None)
+    return (
+        pdf.to_bytes(),
+        filename,
+        "\n".join(cap_lines),
+        {
+            "company_name": comp,
+            "period": db["period"],
+            "total_vouchers": total_v,
+            "total_value": total_val,
+        },
+    )
+
+
+# ======================================================================
+# 8b. Daily Billing PDF (Sales Bills + Product Summary & Products per Bill)
+# ======================================================================
+def render_daily_billing_pdf(
+    engine: TallyAccountingEngine,
+    company_query: Optional[str],
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+) -> tuple[Optional[bytes], str, str, dict[str, Any]]:
+    bill = engine.get_daily_billing(
+        company_query,
+        from_date=from_date,
+        to_date=to_date,
+        limit=PDF_MAX_ROWS,
+    )
+    if "error" in bill:
+        return None, "", bill["error"], bill
+
+    comp = bill["company_name"]
+    sync_ts = bill.get("last_sync_at") or "N/A"
+    bills = bill.get("bills", [])
+    prod_sum = bill.get("product_summary", [])
+    bill_count = int(bill["bill_count"])
+    unique_prods = int(bill["unique_product_count"])
+    total_qty = bill["total_product_qty"]
+
+    pdf = TallyPDF(
+        title="Daily Billing & Product Register",
+        subtitle=f"{comp}  |  Date: {bill['period']}",
+        sync_ts=sync_ts,
+    )
+    pdf.add_page()
+
+    pdf.add_kpi_cards(
         [
-            f"**{comp}** — Daybook PDF ({db['period']})",
-            f"• **Total Vouchers:** **{total_v}** | **Total Value:** {format_inr_short(total_val)}",
-            f"\n_Data as of: {sync_ts}_",
+            ("Total Bills", str(bill_count), bill["period"], NAVY),
+            ("Total Billing Value", bill["total_billing_short"], bill["total_billing_formatted"], BLUE),
+            ("Products Billed", f"{total_qty:g} units" if unique_prods > 0 else "0 items", f"{bill['total_product_lines']} product line(s)", GREEN),
+            ("Unique Products", str(unique_prods), "Item-wise breakdown below" if unique_prods > 0 else "Accounting-only bills", AMBER),
         ]
     )
-    return pdf.to_bytes(), filename, caption, {"company_name": comp, "total_vouchers": total_v}
+
+    if prod_sum:
+        pdf.add_section_heading("Product-wise Billing Summary", right_note=f"{unique_prods} product(s)")
+        p_rows = [
+            [
+                str(i),
+                p["item_name"],
+                str(p["bill_count"]),
+                f"{p['total_qty']:g} {p.get('unit') or ''}".strip(),
+                p["formatted"],
+            ]
+            for i, p in enumerate(prod_sum, start=1)
+        ]
+        prod_total = sum(p["amount"] for p in prod_sum)
+        pdf.add_styled_table(
+            headers=["#", "Product / Stock Item", "Bills", "Total Qty", "Taxable Value (₹)"],
+            rows=p_rows,
+            col_widths=[10, 86, 18, 34, 38],
+            alignments=["CENTER", "LEFT", "RIGHT", "RIGHT", "RIGHT"],
+            total_row=["", f"TOTAL ({unique_prods} Products)", str(bill_count), f"{total_qty:g}", format_inr(prod_total)],
+            font_size=7.6,
+        )
+
+    pdf.add_section_heading(f"Bill-by-Bill Register ({bill_count} Bills)")
+    if bills:
+        b_rows = []
+        for i, b in enumerate(bills, start=1):
+            if b["products"]:
+                p_str = "; ".join(
+                    f"{p['item_name']} ({p['quantity']:g}{(' ' + p['unit']) if p.get('unit') else ''})"
+                    for p in b["products"]
+                )
+            else:
+                p_str = "Accounting-only invoice"
+            b_rows.append(
+                [
+                    str(i),
+                    b.get("voucher_number") or "—",
+                    b["party"],
+                    _safe_text(p_str, 150),
+                    b["formatted"],
+                ]
+            )
+        pdf.add_styled_table(
+            headers=["#", "Bill No", "Party / Customer", "Products Billed", "Bill Amount (₹)"],
+            rows=b_rows,
+            col_widths=[10, 26, 52, 62, 36],
+            alignments=["CENTER", "LEFT", "LEFT", "LEFT", "RIGHT"],
+            total_row=["", "TOTAL", f"{bill_count} sales bills", f"{total_qty:g} units" if unique_prods > 0 else "", bill["total_billing_formatted"]],
+            font_size=7.2,
+            padding=(1.6, 1.3, 1.6, 1.3),
+        )
+    else:
+        pdf.set_font("DejaVu", "", 9)
+        pdf.cell(0, 8, f"No sales bills recorded for {bill['period']}.", new_x="LMARGIN", new_y="NEXT")
+
+    prod_line = (
+        f"• **Products Billed:** {total_qty:g} units across {unique_prods} product(s)"
+        if unique_prods > 0
+        else "• **Products Billed:** Accounting-only invoices (no stock item lines)"
+    )
+    b_preview = []
+    for idx_b, b in enumerate(bills[:5], start=1):
+        vno = f" ({b['voucher_number']})" if b.get("voucher_number") else ""
+        if b["products"]:
+            p_str = ", ".join(
+                f"{p['item_name']} ({p['quantity']:g}{(' ' + p['unit']) if p.get('unit') else ''})"
+                for p in b["products"][:2]
+            )
+            if len(b["products"]) > 2:
+                p_str += f" +{len(b['products']) - 2} more"
+            b_preview.append(f"{idx_b}. {b['party']}{vno}: **{b['short']}** — {p_str}")
+        else:
+            b_preview.append(f"{idx_b}. {b['party']}{vno}: **{b['short']}**")
+
+    cap_lines = [
+        f"**{comp}** — Today's Billing ({bill['period']})",
+        f"• **Total Bills:** **{bill_count}** | **Total Value:** **{bill['total_billing_short']}** ({bill['total_billing_formatted']})",
+        prod_line,
+    ]
+    if b_preview:
+        cap_lines.append("\n" + "\n".join(b_preview))
+    if bill_count > 5:
+        cap_lines.append(f"_All {bill_count} bills & product breakdown attached in PDF above._")
+    cap_lines.append(f"\n_Data as of: {sync_ts}_")
+
+    filename = make_pdf_filename(comp, "Daily_Billing", extra=bill["period"] if " " not in bill["period"] else None)
+    return (
+        pdf.to_bytes(),
+        filename,
+        "\n".join(cap_lines),
+        {
+            "company_name": comp,
+            "period": bill["period"],
+            "bill_count": bill_count,
+            "total_billing_value": bill["total_billing_value"],
+            "unique_product_count": unique_prods,
+        },
+    )
 
 
 # ======================================================================
@@ -1604,6 +1809,10 @@ def generate_pdf_by_type(
         return render_sales_purchase_pdf(engine, company_query=company_query, mode="sales", from_date=from_date, to_date=to_date)
     if rt in ("purchase", "purchases", "purchase_register"):
         return render_sales_purchase_pdf(engine, company_query=company_query, mode="purchase", from_date=from_date, to_date=to_date)
+    if rt in ("billing", "daily_billing", "todays_billing", "bills"):
+        return render_daily_billing_pdf(
+            engine, company_query=company_query, from_date=from_date, to_date=to_date
+        )
     if rt in ("daybook", "day_book", "entries", "vouchers"):
         return render_daybook_pdf(
             engine, company_query=company_query, from_date=from_date, to_date=to_date, voucher_type=voucher_type

@@ -17,6 +17,7 @@ from backend.db.schema import (
     BillAllocation,
     Company,
     Ledger,
+    NotificationPreference,
     StockGroup,
     StockItem,
     StockSnapshot,
@@ -1001,3 +1002,50 @@ class TallyRepository:
             row.role = role
         self.session.flush()
         return row
+
+    def list_all_authorized_user_ids(self, env_allowed_ids: set[int]) -> list[int]:
+        """Return deduplicated sorted Telegram IDs from env whitelist + active DB authorized users."""
+        db_ids = list(
+            self.session.execute(
+                select(AuthorizedUser.telegram_user_id).where(AuthorizedUser.is_active.is_(True))
+            ).scalars()
+        )
+        return sorted({int(uid) for uid in env_allowed_ids} | {int(uid) for uid in db_ids})
+
+    def get_or_create_notification_pref(
+        self, telegram_user_id: int, default_time_ist: str = "19:30"
+    ) -> NotificationPreference:
+        pref = self.session.execute(
+            select(NotificationPreference).where(
+                NotificationPreference.telegram_user_id == telegram_user_id
+            )
+        ).scalar_one_or_none()
+        if pref is None:
+            pref = NotificationPreference(
+                telegram_user_id=telegram_user_id,
+                enabled=True,
+                notify_time_ist=default_time_ist,
+                last_sent_date=None,
+            )
+            self.session.add(pref)
+            self.session.flush()
+        return pref
+
+    def update_notification_pref(
+        self,
+        telegram_user_id: int,
+        *,
+        enabled: Optional[bool] = None,
+        notify_time_ist: Optional[str] = None,
+        last_sent_date: Optional[date] = None,
+    ) -> NotificationPreference:
+        pref = self.get_or_create_notification_pref(telegram_user_id)
+        if enabled is not None:
+            pref.enabled = enabled
+        if notify_time_ist is not None:
+            pref.notify_time_ist = notify_time_ist
+        if last_sent_date is not None:
+            pref.last_sent_date = last_sent_date
+        pref.updated_at = _utcnow()
+        self.session.flush()
+        return pref

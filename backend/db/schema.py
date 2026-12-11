@@ -420,3 +420,18 @@ class AuthorizedUser(Base):
     role: Mapped[str] = mapped_column(String(32), default="owner", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class NotificationPreference(Base):
+    """Persistent per-user Telegram daily notification settings & idempotent delivery lock."""
+
+    __tablename__ = "notification_preferences"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False, index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    notify_time_ist: Mapped[str] = mapped_column(String(5), default="19:30", nullable=False)  # HH:MM 24h IST
+    last_sent_date: Mapped[Optional[date]] = mapped_column(Date)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )

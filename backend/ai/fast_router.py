@@ -360,11 +360,10 @@ def try_fast_route(
             )
             return _return_pdf_response(
                 engine,
-                "daybook",
+                "daily_billing",
                 company_query=bill["company_name"],
                 from_date=target_dt,
                 to_date=target_dt,
-                voucher_type="Sales",
                 auto_overflow_note=note,
             )
 
