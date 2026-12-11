@@ -84,3 +84,52 @@ def test_fast_router_handles_everyday_queries_with_zero_ai_and_png(
 )
 def test_complex_analytical_queries_pass_through_to_gemini(single_company_session, complex_query):
     assert try_fast_route(single_company_session, complex_query) is None
+
+
+def test_daily_billing_and_entries_by_account_format(single_company_session):
+    from backend.accounting.engine import TallyAccountingEngine
+    from backend.ai.tools import build_gemini_tools, execute_tool
+
+    # 1. Engine get_daily_billing returns bill count + per-bill products
+    eng = TallyAccountingEngine(single_company_session)
+    bill = eng.get_daily_billing("Bharat Steel")
+    assert "error" not in bill
+    assert bill["bill_count"] >= 1
+    assert bill["unique_product_count"] >= 1
+    assert any(len(b["products"]) >= 1 for b in bill["bills"])
+
+    # 2. Enriched get_daybook returns accounts + Balance Sheet / Profit & Loss statement classification
+    db = eng.get_daybook("Bharat Steel")
+    assert "error" not in db
+    assert db["total_vouchers"] >= 1
+    assert "summary_by_statement" in db
+    v0 = db["vouchers"][0]
+    assert len(v0["accounts"]) >= 2
+    assert all(a["statement"] in ("Balance Sheet", "Profit & Loss") for a in v0["accounts"])
+
+    # 3. Fast router answers both exact user prompts with 0 Gemini calls + PNG visual
+    res_bill = try_fast_route(single_company_session, "todays billing with product name")
+    assert res_bill is not None
+    txt_b, media_b = res_bill
+    assert "daily billing" in txt_b.lower()
+    assert "total bills" in txt_b.lower()
+    assert len(media_b) == 1 and media_b[0][0].startswith(PNG_MAGIC)
+
+    res_cnt = try_fast_route(single_company_session, "how many bills today?")
+    assert res_cnt is not None
+    assert "total bills" in res_cnt[0].lower()
+
+    res_ent = try_fast_route(
+        single_company_session, "how many entries made today and in which account?"
+    )
+    assert res_ent is not None
+    txt_e, media_e = res_ent
+    assert "daybook" in txt_e.lower()
+    assert "balance sheet" in txt_e.lower() or "profit & loss" in txt_e.lower()
+    assert len(media_e) == 1 and media_e[0][0].startswith(PNG_MAGIC)
+
+    # 4. Gemini tool schema & dispatcher include get_daily_billing
+    tool_names = {fd.name for fd in build_gemini_tools()[0].function_declarations}
+    assert "get_daily_billing" in tool_names
+    t_res = execute_tool(single_company_session, "get_daily_billing", {"company_name": "Bharat Steel"})
+    assert t_res["bill_count"] >= 1

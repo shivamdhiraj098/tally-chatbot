@@ -72,7 +72,9 @@ Current Indian Financial Year: {fy_label(today)} ({fy_start.isoformat()} to {fy_
 
 STRICT RULES:
 1. ZERO HALLUCINATION: NEVER guess or invent any financial figure, balance, party name, or date. Always call the matching tool directly (do NOT call `list_companies` first since synced companies are already listed above!).
-2. ONE SINGLE DIRECT CALL: Call the exact tool for the question in 1 step (e.g., `get_outstanding_bills`, `get_ledger_statement`, `get_cash_and_bank_balances`, `get_profit_and_loss`, `get_balance_sheet`, `get_sales_purchase_summary`, `get_daybook`, `get_stock_summary`, `get_gst_summary`).
+2. ONE SINGLE DIRECT CALL: Call the exact tool for the question in 1 step (e.g., `get_daily_billing`, `get_daybook`, `get_outstanding_bills`, `get_ledger_statement`, `get_cash_and_bank_balances`, `get_profit_and_loss`, `get_balance_sheet`, `get_sales_purchase_summary`, `get_stock_summary`, `get_gst_summary`).
+   - For daily billing questions ("today's billing", "how many bills today", "billing with product name"): call `get_daily_billing` and report exact bill count, total billing value, total products/units billed, and product name(s) per bill. If today has 0 bills, state that clearly.
+   - For daily entry + account/format questions ("how many entries made today and in which account/format"): call `get_daybook` and report exact entry count, voucher types, and for each entry list the affected ledger accounts + whether each hits **Balance Sheet** (e.g., Sundry Debtors, Cash-in-Hand, Bank, Duties & Taxes) or **Profit & Loss** (e.g., Sales Accounts, Purchases, Indirect Expenses).
 3. VISUAL DASHBOARD & PDF REPORTS:
    - For normal concise answers, our system AUTOMATICALLY attaches the matching PNG visual dashboard — do NOT call `generate_dashboard_chart` unless the user asks for a specific chart type.
    - Whenever the user explicitly asks for a **PDF** ("in pdf", "pdf format", "pdf bhejo", "export pdf") OR asks for a **full/complete long list** (>10 parties/items/entries that won't fit in one chat message), call `generate_pdf_report` directly (or `run_safe_readonly_sql` with `max_rows=500` for custom filtered lists — our system automatically converts large SQL results to a multi-page PDF!).
@@ -136,14 +138,15 @@ def _auto_render_visual_for_tools(
                 png, cap, _ = generate_visual_by_type(engine, "sales_trend", company_query=comp, as_of_date=to_dt)
                 if png:
                     return png, cap
-            elif t_name == "get_daybook":
+            elif t_name in ("get_daybook", "get_daily_billing"):
+                vtype = "Sales" if t_name == "get_daily_billing" else t_args.get("voucher_type")
                 png, cap, _ = generate_visual_by_type(
                     engine,
                     "daybook",
                     company_query=comp,
                     from_date=from_dt,
                     to_date=to_dt,
-                    voucher_type=t_args.get("voucher_type"),
+                    voucher_type=vtype,
                 )
                 if png:
                     return png, cap
@@ -209,6 +212,7 @@ def _auto_render_pdf_for_tools(
                 "get_trial_balance": "trial_balance",
                 "get_cash_and_bank_balances": "cash_bank",
                 "get_daybook": "daybook",
+                "get_daily_billing": "daybook",
                 "get_stock_summary": "stock",
                 "get_gst_summary": "gst",
                 "get_multi_company_overview": "overview",

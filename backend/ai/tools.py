@@ -204,7 +204,9 @@ def build_gemini_tools() -> list[types.Tool]:
             name="get_daybook",
             description=(
                 "Get Daybook vouchers for a specific date or date range (defaults to the latest date with entries). "
-                "Optionally filter by voucher type (Sales, Purchase, Receipt, Payment, Contra, Journal)."
+                "Returns total entries, voucher types, AND for each voucher: affected ledger accounts (Dr/Cr), "
+                "Account Groups, Financial Statement format ('Balance Sheet' vs 'Profit & Loss'), and product items. "
+                "Use whenever asked 'how many entries made today and in which account/format'."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -213,6 +215,24 @@ def build_gemini_tools() -> list[types.Tool]:
                     "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
                     "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
                     "voucher_type": types.Schema(type=types.Type.STRING, description="Optional voucher type filter."),
+                },
+                required=["company_name"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="get_daily_billing",
+            description=(
+                "Get daily Sales billing summary for a specific date or date range (defaults to the latest date with Sales bills). "
+                "Returns exact bill count, total billing value, total products & quantities billed, aggregated product summary, "
+                "and per-bill party + product names & quantities. Use whenever asked 'today's billing', 'how many bills today', "
+                "or 'billing with product names'."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "company_name": s_str,
+                    "from_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                    "to_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
                 },
                 required=["company_name"],
             ),
@@ -440,6 +460,12 @@ def execute_tool(
                 from_date=_opt_date(args.get("from_date")),
                 to_date=_opt_date(args.get("to_date")),
                 voucher_type=args.get("voucher_type"),
+            )
+        if tool_name == "get_daily_billing":
+            return engine.get_daily_billing(
+                company_query=args.get("company_name"),
+                from_date=_opt_date(args.get("from_date")),
+                to_date=_opt_date(args.get("to_date")),
             )
         if tool_name == "get_stock_summary":
             return engine.get_stock_summary(

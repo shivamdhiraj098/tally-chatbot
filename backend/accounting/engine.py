@@ -14,6 +14,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from rapidfuzz import fuzz, process
 from sqlalchemy import and_, func, or_, select, text
@@ -263,10 +264,17 @@ class TallyAccountingEngine:
             return id_to_ledger[ranked[0][2]], suggestions[1:]
         return None, suggestions
 
+    def today_local(self) -> date:
+        """Return today's date in the configured business timezone (Asia/Kolkata by default)."""
+        try:
+            return datetime.now(ZoneInfo(self.settings.timezone or "Asia/Kolkata")).date()
+        except Exception:
+            return date.today()
+
     def _effective_as_of(self, company: Company, as_of_date: Optional[date]) -> date:
         if as_of_date is not None:
             return as_of_date
-        return date.today()
+        return self.today_local()
 
     def _get_stock_values(
         self, company: Company, as_of_date: date
@@ -1348,23 +1356,105 @@ class TallyAccountingEngine:
         )
 
         by_type: dict[str, dict[str, Any]] = defaultdict(lambda: {"count": 0, "amount": ZERO})
+        shown_vouchers = vouchers[:limit]
+        shown_ids = [v.id for v in shown_vouchers]
+
+        # Batch-fetch affected ledger accounts (with Balance Sheet vs P&L classification) & products in 2 queries
+        accounts_by_vch: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        items_by_vch: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        stmt_groups: dict[str, set[str]] = defaultdict(set)
+        stmt_vch_ids: dict[str, set[int]] = defaultdict(set)
+
+        if shown_ids:
+            le_rows = self.session.execute(
+                select(
+                    VoucherLedgerEntry.voucher_id,
+                    VoucherLedgerEntry.ledger_name,
+                    VoucherLedgerEntry.amount,
+                    Ledger.primary_group,
+                    Ledger.parent_group_name,
+                    Ledger.is_revenue,
+                    Ledger.nature,
+                )
+                .outerjoin(Ledger, Ledger.id == VoucherLedgerEntry.ledger_id)
+                .where(VoucherLedgerEntry.voucher_id.in_(shown_ids))
+                .order_by(VoucherLedgerEntry.id.asc())
+            ).all()
+            for r in le_rows:
+                amt = _d(r.amount)
+                if amt == ZERO:
+                    continue
+                side = "Dr" if amt < ZERO else "Cr"
+                grp = r.primary_group or r.parent_group_name or "Ledger"
+                statement = "Profit & Loss" if bool(r.is_revenue) else "Balance Sheet"
+                accounts_by_vch[int(r.voucher_id)].append(
+                    {
+                        "ledger_name": r.ledger_name,
+                        "side": side,
+                        "amount": float(abs(amt)),
+                        "formatted": format_inr(abs(amt), sym),
+                        "group": grp,
+                        "statement": statement,
+                    }
+                )
+                stmt_groups[statement].add(grp)
+                stmt_vch_ids[statement].add(int(r.voucher_id))
+
+            inv_rows = self.session.execute(
+                select(
+                    VoucherInventoryEntry.voucher_id,
+                    VoucherInventoryEntry.stock_item_name,
+                    VoucherInventoryEntry.quantity,
+                    VoucherInventoryEntry.unit,
+                    VoucherInventoryEntry.amount,
+                )
+                .where(VoucherInventoryEntry.voucher_id.in_(shown_ids))
+                .order_by(VoucherInventoryEntry.id.asc())
+            ).all()
+            for r in inv_rows:
+                items_by_vch[int(r.voucher_id)].append(
+                    {
+                        "item_name": r.stock_item_name,
+                        "quantity": float(abs(_d(r.quantity))),
+                        "unit": r.unit,
+                        "amount": float(abs(_d(r.amount))),
+                        "formatted": format_inr(abs(_d(r.amount)), sym),
+                    }
+                )
+
         entries = []
-        for v in vouchers:
+        for idx_v, v in enumerate(vouchers):
             amt = _d(v.total_amount)
             by_type[v.voucher_type]["count"] += 1
             by_type[v.voucher_type]["amount"] += amt
-            if len(entries) < limit:
+            if idx_v < limit:
+                accts = accounts_by_vch.get(v.id, [])
+                prods = items_by_vch.get(v.id, [])
+                stmts = sorted({a["statement"] for a in accts})
                 entries.append(
                     {
                         "date": v.voucher_date.isoformat(),
                         "voucher_type": v.voucher_type,
+                        "base_voucher_type": v.base_voucher_type,
                         "voucher_number": v.voucher_number,
                         "party": v.party_ledger_name,
                         "amount": float(amt),
                         "formatted": format_inr(amt, sym),
                         "narration": v.narration,
+                        "accounts": accts,
+                        "statements_affected": stmts,
+                        "products": prods,
                     }
                 )
+
+        summary_by_statement = {
+            st: {
+                "voucher_count": len(stmt_vch_ids[st]),
+                "groups": sorted(stmt_groups[st]),
+            }
+            for st in ("Profit & Loss", "Balance Sheet")
+            if stmt_vch_ids.get(st)
+        }
 
         return {
             "company_name": comp.name,
@@ -1379,7 +1469,144 @@ class TallyAccountingEngine:
                 k: {"count": v["count"], "total": format_inr(v["amount"], sym)}
                 for k, v in sorted(by_type.items())
             },
+            "summary_by_statement": summary_by_statement,
             "vouchers": entries,
+        }
+
+    # ------------------------------------------------------------------
+    # 8b. Daily Billing Summary (Sales Bills + Product Breakdown per Bill)
+    # ------------------------------------------------------------------
+    def get_daily_billing(
+        self,
+        company_query: Optional[str],
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Return Sales billing count, total value, products billed, and product list per bill."""
+        comp, err = self.resolve_company(company_query)
+        if err or comp is None:
+            return {"error": err}
+
+        if from_date is None and to_date is None:
+            latest = self.session.execute(
+                select(func.max(Voucher.voucher_date)).where(
+                    _valid_voucher_filter(comp.id),
+                    Voucher.base_voucher_type == "Sales",
+                )
+            ).scalar_one()
+            start_dt = latest or self.today_local()
+            end_dt = start_dt
+        else:
+            start_dt = from_date or to_date or self.today_local()
+            end_dt = to_date or start_dt
+
+        sym = comp.currency_symbol
+        vouchers = list(
+            self.session.execute(
+                select(Voucher)
+                .where(
+                    _valid_voucher_filter(comp.id, end_dt),
+                    Voucher.voucher_date >= start_dt,
+                    Voucher.base_voucher_type == "Sales",
+                )
+                .order_by(Voucher.voucher_date.desc(), Voucher.id.desc())
+            ).scalars()
+        )
+
+        vch_ids = [v.id for v in vouchers]
+        items_by_vch: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        product_agg: dict[tuple[str, Optional[str]], dict[str, Any]] = defaultdict(
+            lambda: {"qty": ZERO, "amt": ZERO, "vch_ids": set()}
+        )
+
+        if vch_ids:
+            inv_rows = self.session.execute(
+                select(
+                    VoucherInventoryEntry.voucher_id,
+                    VoucherInventoryEntry.stock_item_name,
+                    VoucherInventoryEntry.quantity,
+                    VoucherInventoryEntry.unit,
+                    VoucherInventoryEntry.rate,
+                    VoucherInventoryEntry.amount,
+                )
+                .where(VoucherInventoryEntry.voucher_id.in_(vch_ids))
+                .order_by(VoucherInventoryEntry.id.asc())
+            ).all()
+            for r in inv_rows:
+                qty = abs(_d(r.quantity))
+                amt = abs(_d(r.amount))
+                items_by_vch[int(r.voucher_id)].append(
+                    {
+                        "item_name": r.stock_item_name,
+                        "quantity": float(qty),
+                        "unit": r.unit,
+                        "rate": float(abs(_d(r.rate))),
+                        "amount": float(amt),
+                        "formatted": format_inr(amt, sym),
+                    }
+                )
+                pkey = (r.stock_item_name, r.unit)
+                product_agg[pkey]["qty"] += qty
+                product_agg[pkey]["amt"] += amt
+                product_agg[pkey]["vch_ids"].add(int(r.voucher_id))
+
+        grand_total = ZERO
+        total_product_qty = ZERO
+        total_product_lines = 0
+        bills_out = []
+        for idx_v, v in enumerate(vouchers):
+            amt = _d(v.total_amount)
+            grand_total += amt
+            prods = items_by_vch.get(v.id, [])
+            total_product_lines += len(prods)
+            total_product_qty += sum((_d(p["quantity"]) for p in prods), ZERO)
+            if idx_v < limit:
+                bills_out.append(
+                    {
+                        "date": v.voucher_date.isoformat(),
+                        "voucher_type": v.voucher_type,
+                        "voucher_number": v.voucher_number,
+                        "party": v.party_ledger_name or "Cash / Unspecified",
+                        "amount": float(amt),
+                        "formatted": format_inr(amt, sym),
+                        "short": format_inr_short(amt, sym),
+                        "product_count": len(prods),
+                        "products": prods,
+                    }
+                )
+
+        product_summary = [
+            {
+                "item_name": name,
+                "unit": unit,
+                "total_qty": float(vals["qty"]),
+                "bill_count": len(vals["vch_ids"]),
+                "amount": float(vals["amt"]),
+                "formatted": format_inr(vals["amt"], sym),
+            }
+            for (name, unit), vals in sorted(
+                product_agg.items(), key=lambda x: x[1]["amt"], reverse=True
+            )
+        ]
+
+        return {
+            "company_name": comp.name,
+            "period": (
+                start_dt.isoformat()
+                if start_dt == end_dt
+                else f"{start_dt.isoformat()} to {end_dt.isoformat()}"
+            ),
+            "last_sync_at": _iso_dt(comp.last_sync_at),
+            "bill_count": len(vouchers),
+            "total_billing_value": float(grand_total),
+            "total_billing_formatted": format_inr(grand_total, sym),
+            "total_billing_short": format_inr_short(grand_total, sym),
+            "unique_product_count": len(product_summary),
+            "total_product_lines": total_product_lines,
+            "total_product_qty": float(total_product_qty),
+            "product_summary": product_summary,
+            "bills": bills_out,
         }
 
     # ------------------------------------------------------------------

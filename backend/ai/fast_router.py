@@ -319,23 +319,135 @@ def try_fast_route(
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
     # ------------------------------------------------------------------
-    # 3. Daybook / Today's or Yesterday's Entries
+    # 2b. Daily Billing Summary (Bills Count + Products per Bill)
+    # ------------------------------------------------------------------
+    if _has_any(
+        text_low,
+        (
+            "today's billing", "todays billing", "today billing", "billing today",
+            "today's billings", "todays billings", "today billings", "billings today",
+            "how many bills", "how many billing", "how many billings", "number of bills",
+            "number of billings", "bills today", "today's bills", "todays bills", "today bills",
+            "yesterday billing", "yesterday's billing", "yesterday bills", "yesterday's bills",
+            "daily billing", "aaj ki billing", "aaj ke bill", "aaj kitne bill", "kal ki billing",
+        ),
+    ):
+        today_dt = engine.today_local()
+        target_dt: Optional[date] = None
+        if _has_any(text_low, ("today", "today's", "todays", "aaj")):
+            target_dt = today_dt
+        elif _has_any(text_low, ("yesterday", "yesterday's", "kal")):
+            target_dt = today_dt - timedelta(days=1)
+
+        bill = engine.get_daily_billing(company_hint, from_date=target_dt, to_date=target_dt, limit=25)
+        if "error" in bill:
+            return bill["error"], []
+
+        empty_today_note = None
+        if bill["bill_count"] == 0 and target_dt is not None:
+            latest_b = engine.get_daily_billing(bill["company_name"], limit=25)
+            empty_today_note = (
+                f"No billing recorded on **{bill['period']}** yet — showing latest billing day (**{latest_b['period']}**):"
+            )
+            bill = latest_b
+            target_dt = None
+
+        if wants_pdf or (wants_full and bill["bill_count"] > AUTO_PDF_PARTY_THRESHOLD):
+            note = (
+                empty_today_note
+                if wants_pdf
+                else f"All **{bill['bill_count']} bills** for {bill['period']} — complete PDF attached!"
+            )
+            return _return_pdf_response(
+                engine,
+                "daybook",
+                company_query=bill["company_name"],
+                from_date=target_dt,
+                to_date=target_dt,
+                voucher_type="Sales",
+                auto_overflow_note=note,
+            )
+
+        png, _, _ = generate_visual_by_type(
+            engine,
+            "daybook",
+            company_query=bill["company_name"],
+            from_date=target_dt,
+            to_date=target_dt,
+            voucher_type="Sales",
+        )
+        if bill["bill_count"] == 0:
+            lines = [
+                f"**{bill['company_name']}** — Daily Billing ({bill['period']})",
+                "No sales bills recorded yet.",
+                f"\n_Data as of: {bill.get('last_sync_at') or 'N/A'}_",
+            ]
+            return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+        prod_count = bill["unique_product_count"]
+        total_qty = bill["total_product_qty"]
+        prod_line = (
+            f"• **Products Billed:** {total_qty:g} units across {prod_count} product(s)"
+            if prod_count > 0
+            else "• **Products Billed:** Accounting-only invoices (no stock item lines)"
+        )
+
+        b_lines = []
+        for idx_b, b in enumerate(bill["bills"][:6], start=1):
+            vno = f" ({b['voucher_number']})" if b.get("voucher_number") else ""
+            if b["products"]:
+                p_str = ", ".join(
+                    f"{p['item_name']} ({p['quantity']:g}{(' ' + p['unit']) if p.get('unit') else ''})"
+                    for p in b["products"][:3]
+                )
+                if len(b["products"]) > 3:
+                    p_str += f" +{len(b['products']) - 3} more"
+                b_lines.append(f"{idx_b}. {b['party']}{vno}: **{b['short']}** — {p_str}")
+            else:
+                b_lines.append(f"{idx_b}. {b['party']}{vno}: **{b['short']}**")
+
+        lines = []
+        if empty_today_note:
+            lines.append(empty_today_note)
+        lines.extend(
+            [
+                f"**{bill['company_name']}** — Daily Billing ({bill['period']})",
+                f"• **Total Bills:** **{bill['bill_count']}** | **Total Value:** **{bill['total_billing_short']}** ({bill['total_billing_formatted']})",
+                prod_line,
+                "\n" + "\n".join(b_lines),
+            ]
+        )
+        if bill["bill_count"] > 6:
+            lines.append(f"_Showing 6 of {bill['bill_count']} bills — reply \"todays billing pdf\" for all._")
+        lines.append(f"\n_Data as of: {bill.get('last_sync_at') or 'N/A'}_")
+        return "\n".join(lines), ([(png, lines[0])] if png else [])
+
+    # ------------------------------------------------------------------
+    # 3. Daybook / Today's or Yesterday's Entries (with Account & Statement Format)
     # ------------------------------------------------------------------
     if _has_any(
         text_low,
         (
             "today's entries", "todays entries", "today entries", "today entry",
-            "aaj ki entry", "aaj ke entries", "aaj ka", "daybook", "day book",
-            "yesterday entries", "yesterday's entries", "kal ki entry", "recent entries", "latest entries",
+            "entries made today", "entry made today", "how many entries", "entries today",
+            "aaj ki entry", "aaj ke entries", "aaj kitni entry", "aaj ka", "daybook", "day book",
+            "yesterday entries", "yesterday's entries", "entries yesterday", "kal ki entry",
+            "recent entries", "latest entries",
         ),
     ):
+        today_dt = engine.today_local()
         target_dt: Optional[date] = None
         if _has_any(text_low, ("today", "today's", "todays", "aaj")):
-            target_dt = date.today()
+            target_dt = today_dt
         elif _has_any(text_low, ("yesterday", "yesterday's", "kal")):
-            target_dt = date.today() - timedelta(days=1)
+            target_dt = today_dt - timedelta(days=1)
 
-        db = engine.get_daybook(company_hint, from_date=target_dt, to_date=target_dt, limit=6)
+        asks_accounts = _has_any(
+            text_low,
+            ("account", "accounts", "ledger", "format", "balance sheet", "b/sheet", "p&l", "p and l", "which", "kis", "konsa"),
+        )
+
+        db = engine.get_daybook(company_hint, from_date=target_dt, to_date=target_dt, limit=8)
         if "error" in db:
             return db["error"], []
 
@@ -365,12 +477,52 @@ def try_fast_route(
                 auto_overflow_note=f"All **{db['total_vouchers']} daybook entries** exceed Telegram's message limit — complete PDF attached!",
             )
 
+        def _format_daybook_block(db_data: dict, detailed_accts: bool) -> list[str]:
+            by_type = ", ".join(f"{k}: {v['count']}" for k, v in db_data["summary_by_type"].items())
+            out = [
+                f"**{db_data['company_name']}** — Daybook ({db_data['period']})",
+                f"• **Total Entries:** {db_data['total_vouchers']} ({by_type})",
+            ]
+            stmt_sum = db_data.get("summary_by_statement") or {}
+            if detailed_accts and stmt_sum:
+                parts = []
+                for st_name, st_info in stmt_sum.items():
+                    grps = ", ".join(st_info["groups"][:4])
+                    parts.append(f"**{st_name}** ({grps})")
+                out.append("• **Format / Statements:** " + " + ".join(parts))
+
+            v_lines = []
+            max_show = 4 if detailed_accts else 5
+            for v in db_data["vouchers"][:max_show]:
+                vno = f" #{v['voucher_number']}" if v.get("voucher_number") else ""
+                if detailed_accts and v.get("accounts"):
+                    acct_tags = ", ".join(
+                        f"{a['side']} {a['ledger_name']} [{a['statement']} → {a['group']}]"
+                        for a in v["accounts"][:3]
+                    )
+                    if len(v["accounts"]) > 3:
+                        acct_tags += f" +{len(v['accounts']) - 3} more"
+                    v_lines.append(f"• **{v['voucher_type']}{vno}** ({v['formatted']}): {acct_tags}")
+                else:
+                    v_lines.append(
+                        f"• {v['voucher_type']} | {v.get('party') or v.get('narration') or '—'}: **{v['formatted']}**"
+                    )
+            if v_lines:
+                out.append("\n" + "\n".join(v_lines))
+            out.append(f"\n_Data as of: {db_data.get('last_sync_at') or 'N/A'}_")
+            return out
+
         png, _, _ = generate_visual_by_type(
             engine, "daybook", company_query=db["company_name"], from_date=target_dt, to_date=target_dt
         )
         if db["total_vouchers"] == 0:
-            # Helpful fallback info: tell user the latest date that DOES have entries!
-            latest_db = engine.get_daybook(db["company_name"], limit=3)
+            latest_db = engine.get_daybook(db["company_name"], limit=5)
+            png_latest, _, _ = generate_visual_by_type(engine, "daybook", company_query=db["company_name"])
+            if asks_accounts and latest_db.get("total_vouchers", 0) > 0:
+                lines = [f"No entries recorded on **{db['period']}** yet — latest entries (**{latest_db['period']}**):"]
+                lines.extend(_format_daybook_block(latest_db, detailed_accts=True))
+                return "\n".join(lines), ([(png_latest, lines[0])] if png_latest else [])
+
             latest_period = latest_db.get("period", "N/A")
             lines = [
                 f"**{db['company_name']}** — Daybook ({db['period']})",
@@ -378,21 +530,9 @@ def try_fast_route(
                 f"• Latest entries in Tally are from **{latest_period}** ({latest_db.get('total_vouchers', 0)} vouchers).",
                 f"\n_Data as of: {db.get('last_sync_at') or 'N/A'}_",
             ]
-            # Show latest active daybook visual if today is empty
-            png_latest, _, _ = generate_visual_by_type(engine, "daybook", company_query=db["company_name"])
             return "\n".join(lines), ([(png_latest, lines[0])] if png_latest else [])
 
-        by_type = ", ".join(f"{k}: {v['count']}" for k, v in db["summary_by_type"].items())
-        v_lines = [
-            f"• {v['voucher_type']} | {v.get('party') or v.get('narration') or '—'}: **{v['formatted']}**"
-            for v in db["vouchers"][:5]
-        ]
-        lines = [
-            f"**{db['company_name']}** — Daybook ({db['period']})",
-            f"• **Total Entries:** {db['total_vouchers']} ({by_type})",
-            "\n" + "\n".join(v_lines),
-            f"\n_Data as of: {db.get('last_sync_at') or 'N/A'}_",
-        ]
+        lines = _format_daybook_block(db, detailed_accts=asks_accounts)
         return "\n".join(lines), ([(png, lines[0])] if png else [])
 
     # ------------------------------------------------------------------
