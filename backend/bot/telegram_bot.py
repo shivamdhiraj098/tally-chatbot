@@ -164,11 +164,12 @@ class TallyTelegramBot:
             "/pdf pnl | bs | tb | cash | sales | purchase | stock | daybook | gst\n"
             "Or simply add \"pdf\" to any message (e.g. \"all debtors pdf\", \"Das tractors pdf\")!\n"
             "Long lists that exceed Telegram's limit also switch to PDF automatically.\n\n"
-            "Live Invoice Alerts & Evening PDF Digest:\n"
-            "• Instant live alerts ONLY when a Sales Invoice is finalized (e-Invoice / e-Way Bill generated) — no draft or price-edit noise!\n"
-            "/notify — View Live Invoice Alerts + Evening PDF Digest status\n"
-            "/notify live on | off — Toggle instant finalized-invoice alerts\n"
-            "/notify daily on | off — Toggle 7:30 PM evening PDF summary (all bills + receipts/payments/entries)\n"
+            "Live Tally Alerts & Evening PDF Digest:\n"
+            "• Sales Bills: instant alert ONLY when finalized (e-Invoice / e-Way Bill generated) — zero draft/edit spam!\n"
+            "• Receipts, Payments & Purchases: instant live alerts as soon as posted or edited in Tally!\n"
+            "/notify — View Live Alerts + Evening PDF Digest status\n"
+            "/notify live on | off — Toggle instant live Tally alerts\n"
+            "/notify daily on | off — Toggle 7:30 PM evening PDF summary\n"
             "/notify now — Send today's Billing + Entries PDFs right now\n"
             "/notify latest — Preview 2-PDF digest using latest active Tally date\n"
             "/notify 19:30 (or 8:30pm) — Change evening summary time (IST)\n"
@@ -284,16 +285,16 @@ class TallyTelegramBot:
                     return p.enabled, p.live_alerts_enabled, p.notify_time_ist, p.last_sent_date
 
             enabled, live_on, t_ist, last_dt = await asyncio.to_thread(_load_pref)
-            live_lbl = "ON (Finalized Sales Invoices only — e-Invoice / e-Way Bill)" if live_on else "OFF (Paused)"
+            live_lbl = "ON (Finalized Sales Invoices + Live Receipts/Payments/Purchases)" if live_on else "OFF (Paused)"
             daily_lbl = f"ON at **{format_time_12h(t_ist)}** (`{t_ist}`)" if enabled else "OFF (Paused)"
             msg = (
                 "**Tally Notification Settings**\n\n"
-                f"• **✅ Live Invoice Alerts:** **{live_lbl}**\n"
+                f"• **⚡ Live Tally Alerts:** **{live_lbl}**\n"
                 f"• **📄 Evening PDF Digest:** {daily_lbl}\n"
                 f"• **Last Evening Digest:** {last_dt.isoformat() if last_dt else 'Not sent yet'}\n\n"
                 "**Commands:**\n"
-                "• `/notify live on` / `/notify live off` — Toggle instant finalized-invoice alerts\n"
-                "• `/notify daily on` / `/notify daily off` — Toggle evening PDF wrap-up (all bills & entries)\n"
+                "• `/notify live on` / `/notify live off` — Toggle instant live alerts\n"
+                "• `/notify daily on` / `/notify daily off` — Toggle evening PDF wrap-up\n"
                 "• `/notify on` / `/notify off` — Turn BOTH on or off\n"
                 "• `/notify now` — Send today's Billing + Entries PDFs right now\n"
                 "• `/notify latest` — Preview 2-PDF digest using latest active Tally date\n"
@@ -310,7 +311,7 @@ class TallyTelegramBot:
             await asyncio.to_thread(_live_on)
             await self._send_html_text(
                 update,
-                "✅ **Live Invoice Alerts enabled!** You will be notified within ~20 seconds whenever a Sales Invoice is finalized (e-Invoice / e-Way Bill generated) in Tally — draft saves and price edits stay silent.",
+                "⚡ **Live Tally Alerts enabled!** You will be notified within ~20 seconds for every finalized Sales Invoice (e-Invoice / e-Way Bill) and every Receipt, Payment, or Purchase entry — draft sales & pre-invoice price edits stay silent.",
             )
             return
 
