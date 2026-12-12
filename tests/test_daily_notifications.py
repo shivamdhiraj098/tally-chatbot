@@ -39,12 +39,19 @@ PDF_MAGIC = b"%PDF-"
 class _FakeTelegramBot:
     def __init__(self) -> None:
         self.documents: list[dict] = []
+        self.photos: list[dict] = []
         self.messages: list[dict] = []
 
     async def send_document(self, chat_id, document, filename, caption, parse_mode=None):
         data = document.read()
         self.documents.append(
             {"chat_id": chat_id, "filename": filename, "caption": caption, "size": len(data), "data": data}
+        )
+
+    async def send_photo(self, chat_id, photo, caption=None, parse_mode=None):
+        data = photo.read()
+        self.photos.append(
+            {"chat_id": chat_id, "caption": caption or "", "size": len(data), "data": data}
         )
 
     async def send_message(self, chat_id, text, parse_mode=None, disable_web_page_preview=True):
@@ -368,13 +375,15 @@ async def test_live_tally_alerts_only_fire_on_finalized_sales_invoices_and_migra
     assert fin_events[0]["amount"] == 145000.0
     sent_cnt = await dispatch_live_tally_events(bot, env_ids, fin_events, current_ist=ts)
     assert sent_cnt == 2
-    assert {m["chat_id"] for m in bot.messages} == {111111, 222222}  # 333333 skipped!
-    txt = bot.messages[0]["text"]
-    assert "Finalized Sales Invoice" in txt
+    assert len(bot.photos) == 2
+    assert {p["chat_id"] for p in bot.photos} == {111111, 222222}  # 333333 skipped!
+    assert bot.photos[0]["data"].startswith(b"\x89PNG\r\n\x1a\n")
+    txt = bot.photos[0]["caption"]
+    assert "Sales Invoice Finalized" in txt
     assert "KAI/26-27/316" in txt
     assert "₹1,45,000.00" in txt
     assert "112610045678901" in txt
-    assert "[B/S]" in txt and "[P&amp;L]" in txt
+    assert "[B/S]" not in txt  # Simplified live caption stays clean & jargon-free!
 
     # 7. Adding e-Way Bill 30s later with NO amount/party change -> MUST NOT send a duplicate alert!
     with get_db_session() as session:
@@ -419,7 +428,7 @@ async def test_live_tally_alerts_only_fire_on_finalized_sales_invoices_and_migra
         )
         cancel_events = list(repo.last_voucher_events)
     assert len(cancel_events) == 1 and cancel_events[0]["action"] == "cancelled"
-    assert "Invoice Cancelled in Tally" in format_live_tally_alert(cancel_events, current_ist=ts)
+    assert "Sales Invoice Cancelled" in format_live_tally_alert(cancel_events, current_ist=ts)
 
     # 9. Deleting a Receipt via reconcile -> silent (Receipts/Payments/Purchases stay in 7:30 PM PDF!)
     keep_guids = [v.guid for v in vchs] + ["LIVE-BILL-GUID-316"]
@@ -431,9 +440,12 @@ async def test_live_tally_alerts_only_fire_on_finalized_sales_invoices_and_migra
         assert del_cnt == 1
         assert repo.last_voucher_events == []
 
-    # 10. Multi-invoice grouping (8 finalized invoices -> 1 compact summary with top 5 + "…and 3 more")
+    # 10. Multi-invoice grouping (8 finalized invoices -> 1 compact summary + valid grouped PNG card)
+    from backend.visuals.charts import render_live_invoice_card_png
+
     many_events = [dict(fin_events[0], voucher_number=f"KAI/{i}") for i in range(1, 9)]
     grouped_msg = format_live_tally_alert(many_events, current_ist=ts)
-    assert "8 Live Tally Updates" in grouped_msg
-    assert "Finalized Invoices: 8" in grouped_msg
-    assert "and 3 more update(s)" in grouped_msg
+    assert "8 Sales Invoices Finalized" in grouped_msg
+    assert "and 3 more" in grouped_msg
+    grouped_png = render_live_invoice_card_png(many_events, "4:19 PM IST")
+    assert grouped_png is not None and grouped_png.startswith(b"\x89PNG\r\n\x1a\n")

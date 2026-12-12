@@ -465,7 +465,7 @@ def _format_products_inline(products: list[dict[str, Any]], max_items: int = 4) 
     for p in products[:max_items]:
         qty = p.get("quantity") or 0
         unit = f" {p['unit']}" if p.get("unit") else ""
-        parts.append(f"{p['item_name']} ({qty:g}{unit})")
+        parts.append(f"{p['item_name']} × {qty:g}{unit}")
     if len(products) > max_items:
         parts.append(f"+{len(products) - max_items} more")
     return ", ".join(parts)
@@ -489,135 +489,80 @@ def format_live_tally_alert(
     events: list[dict[str, Any]],
     current_ist: Optional[datetime] = None,
 ) -> str:
-    """Format 1 or more real-time Tally voucher changes into a single crisp, engaging Telegram alert."""
+    """Format 1 or more live finalized Sales Invoices into a short, ultra-clean structured Telegram caption."""
     if not events:
         return ""
 
     now = current_ist or now_ist()
     time_lbl = now.strftime("%I:%M %p IST").lstrip("0")
 
-    # Case 1: Single live event (90% of day-to-day office activity) -> rich individual card
+    # Case 1: Single live invoice (90%+ of real-time alerts) -> clean 5-6 line structured card caption
     if len(events) == 1:
         ev = events[0]
-        comp = ev.get("company_name") or "Tally Company"
-        vtype = ev.get("voucher_type") or "Entry"
-        vno = f" #{ev['voucher_number']}" if ev.get("voucher_number") else ""
+        vno = ev.get("voucher_number") or "—"
         dt_lbl = _format_event_date(ev.get("voucher_date"))
-        party = (ev.get("party") or "").strip()
-        action = ev.get("action") or "new_entry"
+        party = (ev.get("party") or "Cash / Walk-in").strip()
+        action = ev.get("action") or "finalized_invoice"
+
+        header_map = {
+            "finalized_invoice": "✅ **Sales Invoice Finalized**",
+            "edited_billing": "✏️ **Sales Invoice Updated**",
+            "cancelled": "❌ **Sales Invoice Cancelled**",
+            "deleted": "🗑️ **Sales Invoice Deleted**",
+        }
+        header = header_map.get(action, _event_header(ev))
 
         lines = [
-            _event_header(ev),
-            f"**{comp}**",
-            f"• **Invoice:** {vtype}{vno} | **Date:** {dt_lbl}"
-            if action == "finalized_invoice"
-            else f"• **Voucher:** {vtype}{vno} | **Date:** {dt_lbl}",
+            header,
+            f"• **Party:** {party}",
+            f"• **Amount:** {_format_amount_change(ev)}",
         ]
-        if party:
-            lines.append(f"• **Party:** {party}")
-        amt_label = "Final Amount" if action == "finalized_invoice" else "Amount"
-        lines.append(f"• **{amt_label}:** {_format_amount_change(ev)}")
 
-        if action in ("edited_billing", "edited_entry"):
+        prod_str = _format_products_inline(ev.get("products") or [], max_items=3)
+        if prod_str:
+            lines.append(f"• **Items:** {prod_str}")
+
+        lines.append(f"• **Bill No:** `{vno}` • {dt_lbl}")
+
+        if action == "edited_billing":
             non_amt_changes = [c for c in (ev.get("changes") or []) if c != "amount"]
             if non_amt_changes:
-                lines.append("• **Updated:** " + "; ".join(non_amt_changes[:3]))
-            elif "amount" not in (ev.get("changes") or []):
-                lines.append("• **Updated:** Line items, accounts, or narration modified")
+                lines.append("• **Changed:** " + "; ".join(non_amt_changes[:2]))
 
-        prod_str = _format_products_inline(ev.get("products") or [], max_items=4)
-        if prod_str:
-            lines.append(f"• **Products:** {prod_str}")
-
-        # Show e-Invoice Ack / e-Way Bill proof on finalized invoices
-        inv_badges: list[str] = []
+        ver_parts: list[str] = []
         if ev.get("irn_ack_no"):
-            inv_badges.append(f"e-Invoice Ack `{ev['irn_ack_no']}`")
+            ver_parts.append(f"e-Invoice Ack `{ev['irn_ack_no']}`")
         elif ev.get("irn"):
-            inv_badges.append("e-Invoice IRN Verified")
+            ver_parts.append("e-Invoice Verified")
         if ev.get("eway_bill_no"):
-            inv_badges.append(f"e-Way Bill `{ev['eway_bill_no']}`")
-        if inv_badges:
-            lines.append("• **Verified:** " + " | ".join(inv_badges))
+            ver_parts.append(f"e-Way Bill `{ev['eway_bill_no']}`")
+        if ver_parts:
+            lines.append("• **Verified:** " + " | ".join(ver_parts))
 
-        accts = ev.get("accounts") or []
-        if accts:
-            stmts = sorted({a["statement"] for a in accts if a.get("statement")})
-            if stmts:
-                lines.append("• **Format:** " + " + ".join(stmts))
-            acct_tags = [
-                f"{a['side']} {a['ledger_name']} [{'P&L' if a.get('statement') == 'Profit & Loss' else 'B/S'}]"
-                for a in accts[:4]
-            ]
-            if len(accts) > 4:
-                acct_tags.append(f"+{len(accts) - 4} more")
-            lines.append("• **Accounts:** " + ", ".join(acct_tags))
-
-        narr = (ev.get("narration") or "").strip()
-        if narr:
-            short_narr = narr if len(narr) <= 110 else narr[:107].rstrip() + "…"
-            lines.append(f"• **Note:** {short_narr}")
-
-        # Interactive engagement prompt so the owner can immediately drill deeper
-        quick_hint = (
-            'Reply "todays billing"'
-            if action in ("finalized_invoice", "new_billing", "edited_billing")
-            else 'Reply "todays entries"'
-        )
-        if party:
-            short_p = party.split(",")[0].strip()[:26].rstrip()
-            quick_hint += f' or "{short_p} ledger"'
-        lines.append(f"\n_Live at {time_lbl} • {quick_hint} anytime_")
+        lines.append(f"\n_Live at {time_lbl} • Reply \"todays billing\" for full day summary_")
         return "\n".join(lines)
 
-    # Case 2: Multiple live events in the same 20s sync batch -> single grouped alert (zero phone spam!)
-    companies = sorted({ev.get("company_name") or "Tally" for ev in events})
-    comp_title = companies[0] if len(companies) == 1 else f"{len(companies)} Companies"
+    # Case 2: Multiple invoices in the same 20s sync batch -> single crisp numbered list
     sym = events[0].get("currency_symbol") or "₹"
     total_val = sum(float(ev.get("amount") or 0.0) for ev in events)
 
-    counts: dict[str, int] = {}
-    for ev in events:
-        act = ev.get("action") or "new_entry"
-        label = {
-            "finalized_invoice": "Finalized Invoices",
-            "new_billing": "New Billing",
-            "edited_billing": "Invoice Edited",
-            "new_entry": "New Entry",
-            "edited_entry": "Entry Edited",
-            "cancelled": "Cancelled",
-            "deleted": "Deleted",
-        }.get(act, "Update")
-        counts[label] = counts.get(label, 0) + 1
-    summary_str = ", ".join(f"{k}: {v}" for k, v in counts.items())
-
     lines = [
-        f"⚡ **{len(events)} Live Tally Updates**",
-        f"**{comp_title}**",
-        f"• **Summary:** {summary_str} | **Total:** **{format_inr_short(total_val, sym)}**",
+        f"✅ **{len(events)} Sales Invoices Finalized** — **{format_inr_short(total_val, sym)}**",
         "",
     ]
 
     max_show = 5
-    for ev in events[:max_show]:
-        tag = _event_short_tag(ev)
-        vno = f" #{ev['voucher_number']}" if ev.get("voucher_number") else ""
+    for idx, ev in enumerate(events[:max_show], start=1):
+        vno = f" (`{ev['voucher_number']}`)" if ev.get("voucher_number") else ""
         party = (ev.get("party") or "—").strip()
-        amt_str = _format_amount_change(ev)
-        detail = _format_products_inline(ev.get("products") or [], max_items=2)
-        if not detail and ev.get("accounts"):
-            stmts = sorted(
-                {"P&L" if a.get("statement") == "Profit & Loss" else "B/S" for a in ev["accounts"]}
-            )
-            detail = "/".join(stmts)
-        extra = f" — {detail}" if detail else ""
-        lines.append(f"• **{tag}{vno}** | {party}: {amt_str}{extra}")
+        amt_s = format_inr_short(float(ev.get("amount") or 0.0), sym)
+        prod_s = _format_products_inline(ev.get("products") or [], max_items=2)
+        extra = f" — {prod_s}" if prod_s else ""
+        lines.append(f"{idx}. **{party}**{vno}: **{amt_s}**{extra}")
 
     if len(events) > max_show:
-        lines.append(
-            f"\n_…and {len(events) - max_show} more update(s). Reply \"todays entries\" or `/pdf daybook` for all._"
-        )
-    lines.append(f"\n_Live at {time_lbl} • Reply \"todays billing\" or \"todays entries\" anytime_")
+        lines.append(f"\n_…and {len(events) - max_show} more. Reply \"todays billing pdf\" for all._")
+    lines.append(f"\n_Live at {time_lbl} • Reply \"todays billing\" for full day summary_")
     return "\n".join(lines)
 
 
@@ -627,7 +572,7 @@ async def dispatch_live_tally_events(
     events: list[dict[str, Any]],
     current_ist: Optional[datetime] = None,
 ) -> int:
-    """Send real-time Tally change alerts to all authorized users who have live alerts enabled."""
+    """Send a crisp visual PNG invoice card + simplified caption to all enabled authorized users."""
     if not events:
         return 0
 
@@ -648,34 +593,70 @@ async def dispatch_live_tally_events(
     if not recipients:
         return 0
 
-    msg_text = format_live_tally_alert(events, current_ist=current_ist)
+    now = current_ist or now_ist()
+    time_lbl = now.strftime("%I:%M %p IST").lstrip("0")
+    msg_text = format_live_tally_alert(events, current_ist=now)
     if not msg_text:
         return 0
 
-    html_msg = _md_to_html(msg_text)
+    # Render ONE crisp mobile PNG card once for all recipients (zero DB queries, ~150ms)
+    card_png: Optional[bytes] = None
+    try:
+        from backend.visuals.charts import render_live_invoice_card_png
+
+        card_png = await asyncio.to_thread(render_live_invoice_card_png, events, time_lbl)
+    except Exception:
+        logger.exception("Failed rendering live invoice visual PNG card; falling back to text alert")
+
+    trimmed = _trim_caption(msg_text, max_len=920)
+    html_cap = _md_to_html(trimmed)
+    if len(html_cap) > 1020:
+        html_cap = _md_to_html(_trim_caption(msg_text, max_len=780))
+
     notified = 0
     for uid in recipients:
         try:
-            try:
-                await bot.send_message(
-                    chat_id=uid,
-                    text=html_msg[:4000],
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            except BadRequest:
-                await bot.send_message(
-                    chat_id=uid,
-                    text=msg_text[:4000],
-                    disable_web_page_preview=True,
-                )
+            if card_png:
+                bio = io.BytesIO(card_png)
+                bio.name = "live_invoice.png"
+                try:
+                    await bot.send_photo(
+                        chat_id=uid,
+                        photo=bio,
+                        caption=html_cap,
+                        parse_mode=ParseMode.HTML,
+                    )
+                except BadRequest:
+                    bio2 = io.BytesIO(card_png)
+                    bio2.name = "live_invoice.png"
+                    await bot.send_photo(
+                        chat_id=uid,
+                        photo=bio2,
+                        caption=trimmed,
+                    )
+            else:
+                html_msg = _md_to_html(msg_text)
+                try:
+                    await bot.send_message(
+                        chat_id=uid,
+                        text=html_msg[:4000],
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                except BadRequest:
+                    await bot.send_message(
+                        chat_id=uid,
+                        text=msg_text[:4000],
+                        disable_web_page_preview=True,
+                    )
             notified += 1
         except TelegramError as exc:
             logger.warning("Could not deliver live Tally alert to Telegram user %s: %s", uid, exc)
 
     logger.info(
-        "Dispatched live Tally alert (%d event(s)) to %d/%d authorized user(s).",
+        "Dispatched live Tally alert (%d event(s), visual=%s) to %d/%d authorized user(s).",
         len(events),
+        bool(card_png),
         notified,
         len(recipients),
     )

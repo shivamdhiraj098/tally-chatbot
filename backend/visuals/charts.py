@@ -1290,3 +1290,348 @@ def generate_visual_by_type(
     if ct in ("pnl_expenses", "pnl", "expenses", "profit_loss"):
         return render_pnl_expenses_chart(engine, company_query=company_query, as_of_date=as_of_date)
     return render_executive_dashboard(engine, company_query=company_query, as_of_date=as_of_date)
+
+
+# ======================================================================
+# 10. Real-Time Live Sales Invoice Visual Card (Mobile-First PNG)
+# ======================================================================
+def render_live_invoice_card_png(
+    events: list[dict[str, Any]],
+    time_label: str = "",
+) -> Optional[bytes]:
+    """Render a crisp, high-contrast mobile PNG card for 1 or more live finalized Sales Invoices."""
+    if not events:
+        return None
+
+    sym = events[0].get("currency_symbol") or SYM
+    # Use SYM when currency is INR so matplotlib renders '₹' cleanly
+    disp_sym = SYM if sym in ("₹", "Rs.", "INR") else sym
+
+    def _fmt_dt(iso_str: Optional[str]) -> str:
+        if not iso_str:
+            return ""
+        try:
+            return date.fromisoformat(str(iso_str)).strftime("%d %b %Y")
+        except Exception:
+            return str(iso_str)
+
+    fig = plt.figure(figsize=(9.2, 5.2), facecolor=BG_CANVAS)
+
+    # ------------------------------------------------------------------
+    # Single Invoice Card (90%+ of live alerts)
+    # ------------------------------------------------------------------
+    if len(events) == 1:
+        ev = events[0]
+        action = ev.get("action") or "finalized_invoice"
+        comp = _trunc(ev.get("company_name") or "Tally Company", 52)
+        vno = ev.get("voucher_number") or "—"
+        dt_lbl = _fmt_dt(ev.get("voucher_date"))
+        party = _trunc(ev.get("party") or "Cash / Walk-in Party", 34)
+        amt = float(ev.get("amount") or 0.0)
+        old_amt = ev.get("old_amount")
+        products = ev.get("products") or []
+        accounts = ev.get("accounts") or []
+
+        # Dynamic compact height so 1-item bills have zero awkward empty whitespace
+        n_items = min(len(products), 4) if products else min(len(accounts), 4)
+        fig_h = 4.35 if n_items <= 2 else 5.05
+        plt.close(fig)
+        fig = plt.figure(figsize=(9.2, fig_h), facecolor=BG_CANVAS)
+
+        if action == "edited_billing":
+            accent, soft_bg, title_txt, badge_txt = (
+                C_AMBER, "#FEF3C7", "SALES INVOICE UPDATED", "EDITED",
+            )
+            amt_eyebrow = "UPDATED INVOICE AMOUNT"
+        elif action in ("cancelled", "deleted"):
+            accent, soft_bg, title_txt, badge_txt = (
+                C_RED, "#FEE2E2",
+                "SALES INVOICE CANCELLED" if action == "cancelled" else "SALES INVOICE DELETED",
+                "CANCELLED" if action == "cancelled" else "DELETED",
+            )
+            amt_eyebrow = "CANCELLED AMOUNT" if action == "cancelled" else "DELETED AMOUNT"
+        else:
+            accent, soft_bg, title_txt, badge_txt = (
+                C_GREEN, "#ECFDF5", "SALES INVOICE FINALIZED",
+                "IRN VERIFIED" if (ev.get("irn") or ev.get("irn_ack_no")) else "E-WAY VERIFIED",
+            )
+            amt_eyebrow = "FINAL INVOICE AMOUNT"
+
+        # Top dark header banner (explicit dark-navy fill patch so axis('off') never hides background!)
+        hdr = fig.add_axes([0.0, 0.835, 1.0, 0.165])
+        hdr.set_xlim(0, 1)
+        hdr.set_ylim(0, 1)
+        hdr.axis("off")
+        hdr.add_patch(patches.Rectangle((0.0, 0.0), 1.0, 1.0, facecolor=BG_HEADER, edgecolor="none"))
+        hdr.add_patch(patches.Rectangle((0.0, 0.0), 0.014, 1.0, facecolor=accent, edgecolor="none"))
+        hdr.text(0.036, 0.66, title_txt, color="#FFFFFF", fontsize=15.5, fontweight="bold", va="center")
+        hdr.text(0.036, 0.25, comp, color="#CBD5E1", fontsize=9.5, va="center")
+        hdr.text(
+            0.965, 0.50, badge_txt,
+            color="#FFFFFF", fontsize=9.5, fontweight="bold", ha="right", va="center",
+            bbox=dict(boxstyle="round,pad=0.42", facecolor=accent, edgecolor="none"),
+        )
+
+        # Row 1 Left Card: Party & Bill Metadata
+        c_left = fig.add_axes([0.03, 0.565, 0.555, 0.235])
+        c_left.set_facecolor(BG_CANVAS)
+        c_left.set_xlim(0, 1)
+        c_left.set_ylim(0, 1)
+        c_left.axis("off")
+        c_left.add_patch(
+            patches.FancyBboxPatch(
+                (0.005, 0.03), 0.99, 0.94,
+                boxstyle="round,pad=0.015,rounding_size=0.06",
+                facecolor=BG_CARD, edgecolor=BORDER_COLOR, linewidth=1.1,
+            )
+        )
+        c_left.add_patch(
+            patches.FancyBboxPatch(
+                (0.012, 0.91), 0.976, 0.06,
+                boxstyle="round,pad=0.0,rounding_size=0.03",
+                facecolor=C_BLUE, edgecolor="none",
+            )
+        )
+        c_left.text(0.045, 0.76, "PARTY / CUSTOMER", color=TEXT_MUTED, fontsize=8.5, fontweight="bold", va="center")
+        c_left.text(0.045, 0.48, party, color=TEXT_PRIMARY, fontsize=13.5, fontweight="bold", va="center")
+        bill_meta = f"Bill #{vno}   •   {dt_lbl}" if dt_lbl else f"Bill #{vno}"
+        c_left.text(0.045, 0.19, bill_meta, color=TEXT_SECONDARY, fontsize=9.8, fontweight="bold", va="center")
+
+        # Row 1 Right Card: Hero Final Amount
+        c_right = fig.add_axes([0.605, 0.565, 0.365, 0.235])
+        c_right.set_facecolor(BG_CANVAS)
+        c_right.set_xlim(0, 1)
+        c_right.set_ylim(0, 1)
+        c_right.axis("off")
+        c_right.add_patch(
+            patches.FancyBboxPatch(
+                (0.008, 0.03), 0.984, 0.94,
+                boxstyle="round,pad=0.015,rounding_size=0.06",
+                facecolor=BG_CARD, edgecolor=BORDER_COLOR, linewidth=1.1,
+            )
+        )
+        c_right.add_patch(
+            patches.FancyBboxPatch(
+                (0.016, 0.91), 0.968, 0.06,
+                boxstyle="round,pad=0.0,rounding_size=0.03",
+                facecolor=accent, edgecolor="none",
+            )
+        )
+        c_right.text(0.065, 0.76, amt_eyebrow, color=TEXT_MUTED, fontsize=8.5, fontweight="bold", va="center")
+        c_right.text(
+            0.065, 0.46, format_inr(amt, disp_sym),
+            color=accent, fontsize=17.5, fontweight="bold", va="center",
+        )
+        if old_amt is not None and abs(amt - float(old_amt)) > 0.005:
+            diff = amt - float(old_amt)
+            arrow = "▲ +" if diff > 0 else "▼ -"
+            sub_amt = f"Was {_short_inr(old_amt, disp_sym)}  ({arrow}{_short_inr(abs(diff), disp_sym)})"
+        else:
+            sub_amt = format_inr_short(amt, disp_sym)
+        c_right.text(0.065, 0.19, sub_amt, color=TEXT_SECONDARY, fontsize=9.5, fontweight="bold", va="center")
+
+        # Row 2: Items & Tax Breakdown Table Card
+        tbl = fig.add_axes([0.03, 0.125, 0.94, 0.405])
+        tbl.set_facecolor(BG_CANVAS)
+        tbl.set_xlim(0, 1)
+        tbl.set_ylim(0, 1)
+        tbl.axis("off")
+        tbl.add_patch(
+            patches.FancyBboxPatch(
+                (0.003, 0.02), 0.994, 0.96,
+                boxstyle="round,pad=0.008,rounding_size=0.03",
+                facecolor=BG_CARD, edgecolor=BORDER_COLOR, linewidth=1.1,
+            )
+        )
+        # Table Header Bar
+        tbl.add_patch(
+            patches.FancyBboxPatch(
+                (0.012, 0.80), 0.976, 0.15,
+                boxstyle="round,pad=0.0,rounding_size=0.02",
+                facecolor="#1E293B", edgecolor="none",
+            )
+        )
+
+        if products:
+            tbl.text(0.03, 0.875, "PRODUCT / ITEM", color="#FFFFFF", fontsize=9.2, fontweight="bold", va="center")
+            tbl.text(0.68, 0.875, "QUANTITY", color="#FFFFFF", fontsize=9.2, fontweight="bold", ha="right", va="center")
+            tbl.text(0.965, 0.875, f"VALUE ({disp_sym})", color="#FFFFFF", fontsize=9.2, fontweight="bold", ha="right", va="center")
+
+            max_rows = 4
+            shown = products[:max_rows]
+            extra_n = max(0, len(products) - max_rows)
+            row_count = len(shown) + (1 if extra_n else 0)
+            avail_h = 0.51
+            rh = min(0.24, avail_h / max(row_count, 1))
+
+            for idx, p in enumerate(shown):
+                yb = 0.78 - (idx + 1) * rh
+                tbl.add_patch(
+                    patches.Rectangle(
+                        (0.012, yb), 0.976, rh,
+                        facecolor="#F8FAFC" if idx % 2 else "#FFFFFF",
+                        edgecolor="#E2E8F0", linewidth=0.5,
+                    )
+                )
+                yc = yb + rh / 2
+                qty_val = float(p.get("quantity") or 0)
+                unit_s = f" {p['unit']}" if p.get("unit") else ""
+                p_amt = float(p.get("amount") or 0)
+                tbl.text(0.03, yc, _trunc(p.get("item_name") or "Item", 42), color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", va="center")
+                tbl.text(0.68, yc, f"{qty_val:g}{unit_s}", color=C_BLUE, fontsize=10.5, fontweight="bold", ha="right", va="center")
+                tbl.text(0.965, yc, format_inr(p_amt, disp_sym), color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", ha="right", va="center")
+
+            if extra_n:
+                yb = 0.78 - (len(shown) + 1) * rh
+                tbl.text(0.03, yb + rh / 2, f"+ {extra_n} more product(s) — reply 'todays billing pdf' for full list", color=TEXT_MUTED, fontsize=9, style="italic", va="center")
+
+            # Compute taxable vs GST summary cleanly
+            taxable_sum = sum(float(p.get("amount") or 0) for p in products)
+            gst_sum = sum(
+                float(a.get("amount") or 0)
+                for a in accounts
+                if "duties" in (a.get("group") or "").lower() or "gst" in (a.get("ledger_name") or "").lower()
+            )
+            if gst_sum <= 0 and amt > taxable_sum > 0:
+                gst_sum = amt - taxable_sum
+            left_summary = (
+                f"Taxable: {format_inr(taxable_sum, disp_sym)}   +   GST: {format_inr(gst_sum, disp_sym)}"
+                if gst_sum > 0.01
+                else f"Items: {len(products)} product(s)"
+            )
+        else:
+            # Accounting-only invoice fallback
+            tbl.text(0.03, 0.875, "PARTICULARS", color="#FFFFFF", fontsize=9.2, fontweight="bold", va="center")
+            tbl.text(0.965, 0.875, f"AMOUNT ({disp_sym})", color="#FFFFFF", fontsize=9.2, fontweight="bold", ha="right", va="center")
+            non_party = [a for a in accounts if (a.get("ledger_name") or "").lower() != (ev.get("party") or "").lower()]
+            shown_a = (non_party or accounts)[:4]
+            rh = min(0.24, 0.51 / max(len(shown_a), 1))
+            for idx, a in enumerate(shown_a):
+                yb = 0.78 - (idx + 1) * rh
+                tbl.add_patch(
+                    patches.Rectangle(
+                        (0.012, yb), 0.976, rh,
+                        facecolor="#F8FAFC" if idx % 2 else "#FFFFFF",
+                        edgecolor="#E2E8F0", linewidth=0.5,
+                    )
+                )
+                yc = yb + rh / 2
+                tbl.text(0.03, yc, _trunc(a.get("ledger_name") or "Ledger", 48), color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", va="center")
+                tbl.text(0.965, yc, format_inr(float(a.get("amount") or 0), disp_sym), color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", ha="right", va="center")
+            left_summary = f"Voucher: {ev.get('voucher_type') or 'Sales'} #{vno}"
+
+        # Bottom highlighted Total bar inside Table Card
+        tbl.add_patch(
+            patches.FancyBboxPatch(
+                (0.012, 0.06), 0.976, 0.175,
+                boxstyle="round,pad=0.0,rounding_size=0.02",
+                facecolor=soft_bg, edgecolor=accent, linewidth=1.0,
+            )
+        )
+        tbl.text(0.03, 0.148, left_summary, color=TEXT_SECONDARY, fontsize=9.4, fontweight="bold", va="center")
+        tbl.text(0.965, 0.148, f"TOTAL: {format_inr(amt, disp_sym)}", color=accent, fontsize=11.2, fontweight="bold", ha="right", va="center")
+
+        # Bottom Verification & Timestamp Footer
+        ver_parts: list[str] = []
+        if ev.get("irn_ack_no"):
+            ver_parts.append(f"e-Invoice Ack: {ev['irn_ack_no']}")
+        elif ev.get("irn"):
+            ver_parts.append("e-Invoice IRN Verified")
+        if ev.get("eway_bill_no"):
+            ver_parts.append(f"e-Way Bill: {ev['eway_bill_no']}")
+        left_foot = "  |  ".join(ver_parts) if ver_parts else "Live Tally Notification"
+        right_foot = f"Live at {time_label}  •  Read-Only Tally AI" if time_label else "Read-Only Tally AI"
+        fig.text(0.03, 0.052, left_foot, color=accent if ver_parts else TEXT_MUTED, fontsize=9.2, fontweight="bold", ha="left", va="center")
+        fig.text(0.97, 0.052, right_foot, color=TEXT_MUTED, fontsize=8.8, ha="right", va="center")
+
+        return _fig_to_png(fig, dpi=160)
+
+    # ------------------------------------------------------------------
+    # Grouped Multi-Invoice Card (2+ invoices finalized in the same 20s poll)
+    # ------------------------------------------------------------------
+    comp_names = sorted({ev.get("company_name") or "Tally" for ev in events})
+    comp_title = _trunc(comp_names[0] if len(comp_names) == 1 else f"{len(comp_names)} Companies", 52)
+    total_val = sum(float(ev.get("amount") or 0.0) for ev in events)
+    total_qty = sum(
+        sum(float(p.get("quantity") or 0) for p in (ev.get("products") or []))
+        for ev in events
+    )
+
+    hdr = fig.add_axes([0.0, 0.845, 1.0, 0.155])
+    hdr.set_xlim(0, 1)
+    hdr.set_ylim(0, 1)
+    hdr.axis("off")
+    hdr.add_patch(patches.Rectangle((0.0, 0.0), 1.0, 1.0, facecolor=BG_HEADER, edgecolor="none"))
+    hdr.add_patch(patches.Rectangle((0.0, 0.0), 0.014, 1.0, facecolor=C_GREEN, edgecolor="none"))
+    hdr.text(0.036, 0.65, f"{len(events)} SALES INVOICES FINALIZED", color="#FFFFFF", fontsize=15, fontweight="bold", va="center")
+    hdr.text(0.036, 0.25, comp_title, color="#CBD5E1", fontsize=9.5, va="center")
+    hdr.text(
+        0.965, 0.50, format_inr_short(total_val, disp_sym),
+        color="#FFFFFF", fontsize=10, fontweight="bold", ha="right", va="center",
+        bbox=dict(boxstyle="round,pad=0.42", facecolor=C_GREEN, edgecolor="none"),
+    )
+
+    _draw_kpi_cards(
+        fig,
+        [
+            ("FINALIZED BILLS", str(len(events)), "Verified Invoices", C_BLUE),
+            ("TOTAL VALUE", format_inr_short(total_val, disp_sym), format_inr(total_val, disp_sym), C_GREEN),
+            ("TOTAL QTY", f"{total_qty:g} units" if total_qty > 0 else "—", time_label or "Live Sync", C_TEAL),
+        ],
+        y_bottom=0.645,
+        height=0.17,
+    )
+
+    tbl = fig.add_axes([0.03, 0.10, 0.94, 0.515])
+    tbl.set_facecolor(BG_CANVAS)
+    tbl.set_xlim(0, 1)
+    tbl.set_ylim(0, 1)
+    tbl.axis("off")
+    tbl.add_patch(
+        patches.FancyBboxPatch(
+            (0.003, 0.02), 0.994, 0.96,
+            boxstyle="round,pad=0.008,rounding_size=0.025",
+            facecolor=BG_CARD, edgecolor=BORDER_COLOR, linewidth=1.1,
+        )
+    )
+    tbl.add_patch(
+        patches.FancyBboxPatch(
+            (0.012, 0.84), 0.976, 0.12,
+            boxstyle="round,pad=0.0,rounding_size=0.018",
+            facecolor="#1E293B", edgecolor="none",
+        )
+    )
+    tbl.text(0.025, 0.90, "BILL #", color="#FFFFFF", fontsize=8.8, fontweight="bold", va="center")
+    tbl.text(0.20, 0.90, "PARTY", color="#FFFFFF", fontsize=8.8, fontweight="bold", va="center")
+    tbl.text(0.58, 0.90, "ITEMS", color="#FFFFFF", fontsize=8.8, fontweight="bold", va="center")
+    tbl.text(0.97, 0.90, f"AMOUNT ({disp_sym})", color="#FFFFFF", fontsize=8.8, fontweight="bold", ha="right", va="center")
+
+    shown_e = events[:5]
+    rh = min(0.145, 0.76 / max(len(shown_e) + (1 if len(events) > 5 else 0), 1))
+    for idx, ev in enumerate(shown_e):
+        yb = 0.82 - (idx + 1) * rh
+        tbl.add_patch(
+            patches.Rectangle(
+                (0.012, yb), 0.976, rh,
+                facecolor="#F8FAFC" if idx % 2 else "#FFFFFF",
+                edgecolor="#E2E8F0", linewidth=0.5,
+            )
+        )
+        yc = yb + rh / 2
+        prods = ev.get("products") or []
+        p_lbl = ", ".join(
+            f"{_trunc(p['item_name'], 14)} ×{float(p.get('quantity') or 0):g}" for p in prods[:2]
+        ) or "—"
+        if len(prods) > 2:
+            p_lbl += f" +{len(prods) - 2}"
+        tbl.text(0.025, yc, _trunc(ev.get("voucher_number") or "—", 14), color=C_BLUE, fontsize=8.8, fontweight="bold", va="center")
+        tbl.text(0.20, yc, _trunc(ev.get("party") or "—", 30), color=TEXT_PRIMARY, fontsize=9, fontweight="bold", va="center")
+        tbl.text(0.58, yc, _trunc(p_lbl, 24), color=TEXT_SECONDARY, fontsize=8.8, va="center")
+        tbl.text(0.97, yc, format_inr(float(ev.get("amount") or 0), disp_sym), color=C_GREEN, fontsize=9.2, fontweight="bold", ha="right", va="center")
+
+    if len(events) > 5:
+        yb = 0.82 - 6 * rh
+        tbl.text(0.025, yb + rh / 2, f"+ {len(events) - 5} more invoice(s) — reply 'todays billing pdf' for complete list", color=TEXT_MUTED, fontsize=8.8, style="italic", va="center")
+
+    _draw_footer(fig, f"Live at {time_label}" if time_label else "Live Tally Sync")
+    return _fig_to_png(fig, dpi=160)
