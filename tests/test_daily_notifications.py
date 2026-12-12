@@ -314,7 +314,7 @@ async def test_live_tally_alerts_only_fire_on_finalized_sales_invoices_and_migra
             )
             assert repo.last_voucher_events == [], "Un-invoiced draft/edit must NOT trigger live alert!"
 
-    # 5. Non-Sales entries (Receipts / Payments / Purchases) MUST notify LIVE immediately!
+    # 5. Non-Sales entries (Receipts / Payments / Purchases) MUST stay silent during the day (sent in 7:30 PM PDF only!)
     new_rcpt = VoucherPayload(
         guid="LIVE-RCPT-GUID-768",
         alter_id=base_alter + 35,
@@ -341,9 +341,7 @@ async def test_live_tally_alerts_only_fire_on_finalized_sales_invoices_and_migra
                 chunk_label="delta",
             )
         )
-        rcpt_events = list(repo.last_voucher_events)
-    assert len(rcpt_events) == 1 and rcpt_events[0]["action"] == "new_entry"
-    assert "New Receipt in Tally" in format_live_tally_alert(rcpt_events, current_ist=ts)
+        assert repo.last_voucher_events == []
 
     # 6. Cashier clicks Generate e-Invoice at 4:19 PM (IRN + Ack No stamped!) -> fires ONCE!
     with get_db_session() as session:
@@ -423,17 +421,15 @@ async def test_live_tally_alerts_only_fire_on_finalized_sales_invoices_and_migra
     assert len(cancel_events) == 1 and cancel_events[0]["action"] == "cancelled"
     assert "Invoice Cancelled in Tally" in format_live_tally_alert(cancel_events, current_ist=ts)
 
-    # 9. Deleting a Receipt via reconcile -> notifies LIVE; deleting an un-invoiced draft Sales bill -> silent!
+    # 9. Deleting a Receipt via reconcile -> silent (Receipts/Payments/Purchases stay in 7:30 PM PDF!)
     keep_guids = [v.guid for v in vchs] + ["LIVE-BILL-GUID-316"]
     with get_db_session() as session:
         repo = TallyRepository(session)
         _, del_cnt, _ = repo.reconcile_vouchers(
             ReconcileVouchersRequest(company_guid=meta.guid, active_guids=keep_guids)
         )
-        del_events = list(repo.last_voucher_events)
-    assert del_cnt == 1
-    assert len(del_events) == 1 and del_events[0]["action"] == "deleted"
-    assert "Receipt Deleted in Tally" in format_live_tally_alert(del_events, current_ist=ts)
+        assert del_cnt == 1
+        assert repo.last_voucher_events == []
 
     # 10. Multi-invoice grouping (8 finalized invoices -> 1 compact summary with top 5 + "…and 3 more")
     many_events = [dict(fin_events[0], voucher_number=f"KAI/{i}") for i in range(1, 9)]

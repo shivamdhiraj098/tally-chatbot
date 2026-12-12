@@ -946,9 +946,9 @@ class TallyRepository:
                     event_products_agg[pkey]["amt"] += abs(Decimal(str(ie.amount or 0)))
 
             # Live alert rules:
-            # 1) Sales Bills: alert ONLY when invoice is finalized (e-Invoice IRN / e-Way Bill generated),
-            #    or when an already-finalized invoice is cancelled / materially edited (suppresses draft & price-edit spam!).
-            # 2) Receipts, Payments, Purchases & other accounting entries: alert LIVE on create, edit, or cancel!
+            # 1) Sales Bills: alert LIVE ONLY when invoice is finalized (e-Invoice IRN / e-Way Bill generated),
+            #    or when an already-finalized invoice is cancelled / materially edited (zero draft/price-edit noise!).
+            # 2) Receipts, Payments, Purchases & other entries: silent during the day, delivered together in the 7:30 PM PDF!
             if capture_live_events:
                 is_sales = (base_vtype or "").strip().lower() == "sales"
                 is_non_acct = (
@@ -956,68 +956,34 @@ class TallyRepository:
                     or vp.is_postdated
                     or (base_vtype or "").strip().lower() in NON_ACCOUNTING_VOUCHER_TYPES_LOWER
                 )
-                if not is_non_acct:
+                if is_sales and not is_non_acct:
                     action: Optional[str] = None
                     changes: list[str] = []
                     old_amount_val: Optional[float] = None
 
-                    if is_sales:
-                        now_finalized = _has_finalized_invoice(vp.irn, vp.irn_ack_no, vp.eway_bill_no)
-                        prev_finalized = bool(
-                            prev_snapshot is not None
-                            and not prev_snapshot["is_deleted"]
-                            and prev_snapshot.get("is_finalized")
-                        )
-                        if now_finalized and not prev_finalized:
-                            # Exact moment cashier generated e-Invoice / e-Way Bill -> notify ONCE with final confirmed price!
-                            if not vp.is_cancelled:
-                                action = "finalized_invoice"
-                        elif prev_finalized and prev_snapshot is not None:
-                            # Already-finalized invoice: only notify if cancelled OR materially edited (amount/party/date/no)
-                            if int(vp.alter_id or 0) > prev_snapshot["alter_id"]:
-                                if not prev_snapshot["is_cancelled"] and vp.is_cancelled:
-                                    action = "cancelled"
-                                elif not vp.is_cancelled:
-                                    old_amt = prev_snapshot["total_amount"]
-                                    if old_amt != total_amount:
-                                        old_amount_val = float(old_amt)
-                                        changes.append("amount")
-                                    if (prev_snapshot["party"] or "") != (vp.party_ledger_name or ""):
-                                        changes.append(
-                                            f"Party: {prev_snapshot['party'] or '—'} → {vp.party_ledger_name or '—'}"
-                                        )
-                                    if prev_snapshot["voucher_date"] != vp.voucher_date:
-                                        changes.append(
-                                            f"Date: {prev_snapshot['voucher_date'].isoformat()} → {vp.voucher_date.isoformat()}"
-                                        )
-                                    if (prev_snapshot["voucher_number"] or "") != (vp.voucher_number or ""):
-                                        changes.append(
-                                            f"No: {prev_snapshot['voucher_number'] or '—'} → {vp.voucher_number or '—'}"
-                                        )
-                                    # Suppress duplicate ping when e-Way Bill is added 30s after IRN with no amount/party change!
-                                    if changes:
-                                        action = "edited_billing"
-                    else:
-                        # Receipts, Payments, Purchases, Contra, Journal, Credit/Debit Notes -> notify live!
-                        if prev_snapshot is None or prev_snapshot["is_deleted"]:
-                            if not vp.is_cancelled:
-                                action = "new_entry"
-                        elif int(vp.alter_id or 0) > prev_snapshot["alter_id"]:
+                    now_finalized = _has_finalized_invoice(vp.irn, vp.irn_ack_no, vp.eway_bill_no)
+                    prev_finalized = bool(
+                        prev_snapshot is not None
+                        and not prev_snapshot["is_deleted"]
+                        and prev_snapshot.get("is_finalized")
+                    )
+                    if now_finalized and not prev_finalized:
+                        # Exact moment cashier generated e-Invoice / e-Way Bill -> notify ONCE with final confirmed price!
+                        if not vp.is_cancelled:
+                            action = "finalized_invoice"
+                    elif prev_finalized and prev_snapshot is not None:
+                        # Already-finalized invoice: only notify if cancelled OR materially edited (amount/party/date/no)
+                        if int(vp.alter_id or 0) > prev_snapshot["alter_id"]:
                             if not prev_snapshot["is_cancelled"] and vp.is_cancelled:
                                 action = "cancelled"
                             elif not vp.is_cancelled:
-                                action = "edited_entry"
                                 old_amt = prev_snapshot["total_amount"]
-                                old_amount_val = float(old_amt)
                                 if old_amt != total_amount:
+                                    old_amount_val = float(old_amt)
                                     changes.append("amount")
                                 if (prev_snapshot["party"] or "") != (vp.party_ledger_name or ""):
                                     changes.append(
                                         f"Party: {prev_snapshot['party'] or '—'} → {vp.party_ledger_name or '—'}"
-                                    )
-                                if (prev_snapshot["voucher_type"] or "") != (vp.voucher_type or ""):
-                                    changes.append(
-                                        f"Type: {prev_snapshot['voucher_type']} → {vp.voucher_type}"
                                     )
                                 if prev_snapshot["voucher_date"] != vp.voucher_date:
                                     changes.append(
@@ -1027,6 +993,9 @@ class TallyRepository:
                                     changes.append(
                                         f"No: {prev_snapshot['voucher_number'] or '—'} → {vp.voucher_number or '—'}"
                                     )
+                                # Suppress duplicate ping when e-Way Bill is added 30s after IRN with no amount/party change!
+                                if changes:
+                                    action = "edited_billing"
 
                     if action is not None:
                         live_events.append(
@@ -1134,12 +1103,13 @@ class TallyRepository:
                     or v.is_cancelled
                     or base_low in NON_ACCOUNTING_VOUCHER_TYPES_LOWER
                 )
-                # Suppress deleted un-invoiced draft Sales bills; notify finalized Sales Invoices & all other entries!
-                should_notify = (not is_non_acct) and (
-                    base_low != "sales"
-                    or _has_finalized_invoice(v.irn, v.irn_ack_no, v.eway_bill_no)
+                # Live deletion alerts ONLY for finalized Sales Invoices (Receipts/Payments/Purchases stay in 7:30 PM PDF)
+                is_finalized_sales = (
+                    base_low == "sales"
+                    and not is_non_acct
+                    and _has_finalized_invoice(v.irn, v.irn_ack_no, v.eway_bill_no)
                 )
-                if should_notify:
+                if is_finalized_sales:
                     deleted_events.append(
                         {
                             "action": "deleted",
