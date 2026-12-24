@@ -1755,8 +1755,132 @@ def render_generic_text_pdf(
 # ======================================================================
 # Unified PDF Dispatcher
 # ======================================================================
+def _add_party_statement_pages(
+    pdf: TallyPDF,
+    p: dict[str, Any],
+    *,
+    period: str,
+    is_debtors: bool,
+    heading_title: str,
+) -> None:
+    """Append dedicated page(s) for a single party ledger statement onto `pdf`."""
+    pdf.add_page()
+
+    meta_parts = [f"Period: {period}"]
+    if p.get("gstin"):
+        meta_parts.append(f"GSTIN: {p['gstin']}")
+    if p.get("phone"):
+        meta_parts.append(f"Phone: {p['phone']}")
+    pdf.add_section_heading(
+        heading_title,
+        right_note="  |  ".join(meta_parts[:2]),
+    )
+
+    pdf.add_kpi_cards(
+        [
+            ("Opening Balance", p["opening_balance"], "As of period start", NAVY),
+            ("Total Debit (Dr)", p["period_debit_formatted"], f"{p['total_transactions']} entries", BLUE),
+            ("Total Credit (Cr)", p["period_credit_formatted"], "Payments / Credits", GREEN),
+            (
+                "Closing Balance",
+                p["closing_balance"],
+                "Net Receivable" if is_debtors else "Net Payable",
+                RED if p["net_due"] > 0 else GREEN,
+            ),
+        ]
+    )
+
+    txns = p.get("transactions", [])
+    if txns:
+        t_rows = []
+        for t in txns:
+            desc = t.get("narration") or t.get("party_or_ref") or "—"
+            dr_s = format_inr(t["debit"]) if t["debit"] > 0 else ""
+            cr_s = format_inr(t["credit"]) if t["credit"] > 0 else ""
+            t_rows.append(
+                [
+                    t["date"],
+                    t["voucher_type"],
+                    t.get("voucher_number") or "—",
+                    _safe_text(desc, 70),
+                    dr_s,
+                    cr_s,
+                    t["running_balance"],
+                ]
+            )
+        pdf.add_styled_table(
+            headers=["Date", "Type", "Vch No", "Particulars / Narration", "Debit (₹)", "Credit (₹)", "Balance"],
+            rows=t_rows,
+            col_widths=[20, 20, 18, 52, 24, 24, 28],
+            alignments=["LEFT", "LEFT", "LEFT", "LEFT", "RIGHT", "RIGHT", "RIGHT"],
+            total_row=[
+                "",
+                "TOTAL",
+                f"{len(txns)} vch",
+                f"Closing: {p['closing_balance']}",
+                p["period_debit_formatted"],
+                p["period_credit_formatted"],
+                p["closing_balance"],
+            ],
+            font_size=7.0,
+        )
+    else:
+        pdf.set_font("DejaVu", "", 9.0)
+        pdf.set_text_color(*TEXT_MUTED)
+        pdf.cell(
+            0,
+            8,
+            f"No transactions in {period} (Opening / Closing Balance carried forward: {p['closing_balance']}).",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+        pdf.set_text_color(*TEXT_DARK)
+
+
+def render_single_party_statement_pdf(
+    company_name: str,
+    period: str,
+    sync_ts: str,
+    party: dict[str, Any],
+    *,
+    party_group: str = "debtors",
+    index: int = 1,
+    total_parties: int = 1,
+) -> tuple[bytes, str, str]:
+    """Build a standalone, forward-ready Ledger Statement PDF for ONE single party."""
+    is_debtors = party_group.strip().lower().startswith("deb")
+    party_name = party["ledger_name"]
+
+    pdf = TallyPDF(
+        title=f"Ledger Statement — {party_name}",
+        subtitle=f"{company_name}  |  Period: {period}",
+        sync_ts=sync_ts or "N/A",
+    )
+    _add_party_statement_pages(
+        pdf,
+        party,
+        period=period,
+        is_debtors=is_debtors,
+        heading_title=party_name,
+    )
+
+    # Filename starts with the party's own name so forwarding on WhatsApp/Telegram looks clean!
+    party_slug = _clean_slug(party_name, 36)
+    today_iso = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    filename = f"{party_slug}_Statement_{today_iso}.pdf"
+
+    caption = "\n".join(
+        [
+            f"**{index}/{total_parties} • {party_name}**",
+            f"• **Closing Balance:** **{party['closing_balance']}** _(Opening: {party['opening_balance']})_",
+            f"• **Period:** {period} ({party['total_transactions']} entries)",
+        ]
+    )
+    return pdf.to_bytes(), filename, caption
+
+
 # ======================================================================
-# 2b. All Debtors / Creditors Dedicated Party Statements PDF (1+ Page per Party)
+# 2b. All Debtors / Creditors Dedicated Party Statements PDF (Combined Fallback)
 # ======================================================================
 def render_all_party_statements_pdf(
     engine: TallyAccountingEngine,
@@ -1765,7 +1889,7 @@ def render_all_party_statements_pdf(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
 ) -> tuple[Optional[bytes], str, str, dict[str, Any]]:
-    """Build ONE multi-page PDF with a Master Index followed by dedicated page(s) for EVERY party."""
+    """Build ONE multi-page PDF with dedicated page(s) for EVERY active party."""
     data = engine.get_all_party_statements(
         company_query,
         party_group=party_group,
@@ -1793,81 +1917,14 @@ def render_all_party_statements_pdf(
         pdf.set_font("DejaVu", "", 9.5)
         pdf.cell(0, 8, f"No active {group_label} with non-zero balance found for {data['period']}.", new_x="LMARGIN", new_y="NEXT")
 
-    # Dedicated Page(s) for EVERY Party — Page 1 starts immediately with Party #1's statement & transactions!
     for idx_p, p in enumerate(parties, start=1):
-        pdf.add_page()
-
-        # Party Title Banner
-        meta_parts = [f"Period: {data['period']}"]
-        if p.get("gstin"):
-            meta_parts.append(f"GSTIN: {p['gstin']}")
-        if p.get("phone"):
-            meta_parts.append(f"Phone: {p['phone']}")
-        pdf.add_section_heading(
-            f"{idx_p}. {p['ledger_name']}",
-            right_note="  |  ".join(meta_parts[:2]),
+        _add_party_statement_pages(
+            pdf,
+            p,
+            period=data["period"],
+            is_debtors=is_debtors,
+            heading_title=f"{idx_p}. {p['ledger_name']}",
         )
-
-        # 4 Party KPI Cards
-        pdf.add_kpi_cards(
-            [
-                ("Opening Balance", p["opening_balance"], "As of period start", NAVY),
-                ("Total Debit (Dr)", p["period_debit_formatted"], f"{p['total_transactions']} entries", BLUE),
-                ("Total Credit (Cr)", p["period_credit_formatted"], "Payments / Credits", GREEN),
-                (
-                    "Closing Balance",
-                    p["closing_balance"],
-                    "Net Receivable" if is_debtors else "Net Payable",
-                    RED if p["net_due"] > 0 else GREEN,
-                ),
-            ]
-        )
-
-        txns = p.get("transactions", [])
-        if txns:
-            t_rows = []
-            for t in txns:
-                desc = t.get("narration") or t.get("party_or_ref") or "—"
-                dr_s = format_inr(t["debit"]) if t["debit"] > 0 else ""
-                cr_s = format_inr(t["credit"]) if t["credit"] > 0 else ""
-                t_rows.append(
-                    [
-                        t["date"],
-                        t["voucher_type"],
-                        t.get("voucher_number") or "—",
-                        _safe_text(desc, 70),
-                        dr_s,
-                        cr_s,
-                        t["running_balance"],
-                    ]
-                )
-            pdf.add_styled_table(
-                headers=["Date", "Type", "Vch No", "Particulars / Narration", "Debit (₹)", "Credit (₹)", "Balance"],
-                rows=t_rows,
-                col_widths=[20, 20, 18, 52, 24, 24, 28],
-                alignments=["LEFT", "LEFT", "LEFT", "LEFT", "RIGHT", "RIGHT", "RIGHT"],
-                total_row=[
-                    "",
-                    "TOTAL",
-                    f"{len(txns)} vch",
-                    f"Closing: {p['closing_balance']}",
-                    p["period_debit_formatted"],
-                    p["period_credit_formatted"],
-                    p["closing_balance"],
-                ],
-                font_size=7.0,
-            )
-        else:
-            pdf.set_font("DejaVu", "", 9.0)
-            pdf.set_text_color(*TEXT_MUTED)
-            pdf.cell(
-                0,
-                8,
-                f"No transactions in {data['period']} (Opening / Closing Balance carried forward: {p['closing_balance']}).",
-                new_x="LMARGIN",
-                new_y="NEXT",
-            )
-            pdf.set_text_color(*TEXT_DARK)
 
     top_preview = [
         f"{i}. {p['ledger_name']}: **{p['closing_balance']}** ({p['total_transactions']} entries)"

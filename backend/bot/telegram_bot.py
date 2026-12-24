@@ -19,12 +19,12 @@ from typing import Optional
 
 from telegram import Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from backend.accounting.engine import TallyAccountingEngine
 from backend.ai.agent import TallyAIAgent
-from backend.ai.fast_router import try_fast_route
+from backend.ai.fast_router import match_bulk_party_statements_query, try_fast_route
 from backend.bot.notifications import (
     DEFAULT_NOTIFY_TIME_IST,
     build_daily_notification_items,
@@ -36,7 +36,10 @@ from backend.config import get_settings
 from backend.db.engine import get_database_diagnostics, get_db_session, init_db
 from backend.db.repository import TallyRepository
 from backend.visuals.charts import generate_visual_by_type
-from backend.visuals.pdf_reports import generate_pdf_by_type
+from backend.visuals.pdf_reports import (
+    generate_pdf_by_type,
+    render_single_party_statement_pdf,
+)
 
 logger = logging.getLogger("tally_telegram_bot")
 
@@ -91,6 +94,7 @@ class TallyTelegramBot:
     def __init__(self) -> None:
         self.settings = get_settings()
         self.ai_agent = TallyAIAgent()
+        self._active_bulk_sends: set[int] = set()
 
     def _is_authorized(self, user_id: Optional[int]) -> bool:
         if user_id is None:
@@ -512,7 +516,7 @@ class TallyTelegramBot:
                 "**PDF Report Generator** (Zero-AI, Instant, Full Data):\n\n"
                 "• `/pdf billing` — Today's billing & product register PDF\n"
                 "• `/pdf debtors` — Complete list of ALL Sundry Debtors + ageing\n"
-                "• `/pdf debtors_statements` — Dedicated ledger statement page(s) for EVERY debtor in 1 PDF\n"
+                "• `/pdf debtors_statements` — Send 1 separate Ledger Statement PDF per active debtor\n"
                 "• `/pdf creditors` — Complete list of ALL Sundry Creditors\n"
                 "• `/pdf ledger <party name>` — Complete chronological party ledger\n"
                 "• `/pdf pnl` — Full Profit & Loss with ledger breakdown\n"
@@ -536,6 +540,13 @@ class TallyTelegramBot:
         sub = context.args[0].strip().lower()
         rest = " ".join(context.args[1:]).strip() or None
         full_arg = " ".join(context.args).strip()
+
+        if sub in ("debtors_statements", "debtor_statements", "all_debtors_statements"):
+            await self._send_bulk_party_statement_pdfs(update, context, party_group="debtors", company_query=rest)
+            return
+        if sub in ("creditors_statements", "creditor_statements", "all_creditors_statements"):
+            await self._send_bulk_party_statement_pdfs(update, context, party_group="creditors", company_query=rest)
+            return
 
         direct_types = {
             "billing", "daily_billing", "bills",
@@ -624,6 +635,150 @@ class TallyTelegramBot:
     async def cmd_pnlchart(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await self._send_visual_command(update, context, "pnl_expenses")
 
+    async def _send_bulk_party_statement_pdfs(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        party_group: str = "debtors",
+        company_query: Optional[str] = None,
+        pace_seconds: float = 0.35,
+    ) -> int:
+        """Stream 1 dedicated standalone PDF per active party with Telegram RetryAfter flood-control safety."""
+        if not update.effective_chat or not update.effective_message:
+            return 0
+        chat_id = update.effective_chat.id
+
+        if chat_id in self._active_bulk_sends:
+            await self._send_html_text(
+                update,
+                "Already sending your individual party statement PDFs — please wait for the current batch to finish.",
+            )
+            return 0
+
+        self._active_bulk_sends.add(chat_id)
+        sent_count = 0
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+
+            def _fetch_all():
+                with get_db_session() as session:
+                    return TallyAccountingEngine(session).get_all_party_statements(
+                        company_query, party_group=party_group
+                    )
+
+            data = await asyncio.to_thread(_fetch_all)
+            if "error" in data:
+                await self._send_html_text(update, data["error"])
+                return 0
+
+            parties = data.get("parties", [])
+            comp = data["company_name"]
+            group_label = data["party_group"]
+            period = data["period"]
+            sync_ts = data.get("last_sync_at") or "N/A"
+            total_n = len(parties)
+
+            if total_n == 0:
+                await self._send_html_text(
+                    update,
+                    f"**{comp}** — No active {group_label} with non-zero closing balance found for {period}.",
+                )
+                return 0
+
+            metric_lbl = "Receivables" if party_group.startswith("deb") else "Payables"
+            await self._send_html_text(
+                update,
+                f"**{comp}** — Sending **{total_n} individual {group_label} Statement PDFs** "
+                f"(Total {metric_lbl}: **{data['total_outstanding_short']}**)...\n"
+                f"_Each party's statement arrives as its own separate PDF so you can forward it directly._",
+            )
+
+            failed_parties: list[str] = []
+            for idx, party in enumerate(parties, start=1):
+                pdf_bytes, filename, caption = await asyncio.to_thread(
+                    render_single_party_statement_pdf,
+                    comp,
+                    period,
+                    sync_ts,
+                    party,
+                    party_group=party_group,
+                    index=idx,
+                    total_parties=total_n,
+                )
+
+                trimmed = trim_for_caption(caption, max_len=920)
+                html_cap = markdown_to_telegram_html(trimmed)
+                if len(html_cap) > 1020:
+                    html_cap = markdown_to_telegram_html(trim_for_caption(caption, max_len=780))
+
+                delivered = False
+                for attempt in range(4):
+                    try:
+                        bio = io.BytesIO(pdf_bytes)
+                        bio.name = filename
+                        try:
+                            await context.bot.send_document(
+                                chat_id=chat_id,
+                                document=bio,
+                                filename=filename,
+                                caption=html_cap,
+                                parse_mode=ParseMode.HTML,
+                            )
+                        except BadRequest:
+                            bio2 = io.BytesIO(pdf_bytes)
+                            bio2.name = filename
+                            await context.bot.send_document(
+                                chat_id=chat_id,
+                                document=bio2,
+                                filename=filename,
+                                caption=trimmed,
+                            )
+                        delivered = True
+                        sent_count += 1
+                        break
+                    except RetryAfter as exc:
+                        raw_ra = getattr(exc, "retry_after", 3)
+                        wait_s = (raw_ra.total_seconds() if hasattr(raw_ra, "total_seconds") else float(raw_ra)) + 1.0
+                        logger.info(
+                            "Telegram rate-limit on bulk PDF %d/%d (%s); waiting %.1fs...",
+                            idx,
+                            total_n,
+                            party["ledger_name"],
+                            wait_s,
+                        )
+                        await asyncio.sleep(wait_s)
+                    except TelegramError as exc:
+                        logger.warning(
+                            "Failed sending party PDF %d/%d (%s) attempt %d: %s",
+                            idx,
+                            total_n,
+                            party["ledger_name"],
+                            attempt + 1,
+                            exc,
+                        )
+                        await asyncio.sleep(1.5)
+
+                if not delivered:
+                    failed_parties.append(party["ledger_name"])
+
+                if pace_seconds > 0 and idx < total_n:
+                    await asyncio.sleep(pace_seconds)
+
+            done_lines = [
+                f"✅ **Completed!** Sent **{sent_count}/{total_n}** individual {group_label} Statement PDFs.",
+                f"• **Total {metric_lbl}:** **{data['total_outstanding_short']}** ({data['total_outstanding_formatted']})",
+                f"_Data as of: {sync_ts}_",
+            ]
+            if failed_parties:
+                done_lines.append(
+                    f"\n⚠️ Could not deliver {len(failed_parties)} PDF(s): "
+                    + ", ".join(failed_parties[:5])
+                )
+            await self._send_html_text(update, "\n".join(done_lines))
+            return sent_count
+        finally:
+            self._active_bulk_sends.discard(chat_id)
+
     # ------------------------------------------------------------------
     # Free-Form Natural Language Question Handler (STRICTLY 1 Message + Visual!)
     # ------------------------------------------------------------------
@@ -635,6 +790,12 @@ class TallyTelegramBot:
 
         question = update.effective_message.text.strip()
         chat_id = str(update.effective_chat.id) if update.effective_chat else "default"
+
+        # Dedicated 1-PDF-per-party streaming for "all debtors statement" / "all creditors statement"
+        bulk_group = match_bulk_party_statements_query(question)
+        if bulk_group is not None:
+            await self._send_bulk_party_statement_pdfs(update, context, party_group=bulk_group)
+            return
 
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
 

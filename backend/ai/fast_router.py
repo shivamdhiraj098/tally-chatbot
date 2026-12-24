@@ -86,6 +86,33 @@ def wants_full_list_request(text: str) -> bool:
     return bool(_WANTS_FULL_LIST_RE.search(text or ""))
 
 
+_BULK_DEBTORS_STATEMENTS_RE = re.compile(
+    r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:debtors?|debotrs?|debters?|receivables?)\s+(?:ka\s+)?(?:statements?|statments?|staments?|ledgers?|khata)\b"
+    r"|\b(?:statements?|statments?)\s+(?:of\s+)?(?:all\s+)?(?:sundry\s+)?(?:debtors?|debotrs?)\b"
+    r"|\b(?:debtors?|debotrs?)\s+(?:statements?|statments?|ledgers)\b",
+    re.IGNORECASE,
+)
+
+_BULK_CREDITORS_STATEMENTS_RE = re.compile(
+    r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:creditors?|payables?)\s+(?:ka\s+)?(?:statements?|statments?|staments?|ledgers?|khata)\b"
+    r"|\b(?:statements?|statments?)\s+(?:of\s+)?(?:all\s+)?(?:sundry\s+)?creditors?\b"
+    r"|\bcreditors?\s+(?:statements?|statments?|ledgers)\b",
+    re.IGNORECASE,
+)
+
+
+def match_bulk_party_statements_query(text: str) -> Optional[str]:
+    """Return 'debtors' or 'creditors' when the user asks for individual statements of all parties."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 200:
+        return None
+    if _BULK_DEBTORS_STATEMENTS_RE.search(raw):
+        return "debtors"
+    if _BULK_CREDITORS_STATEMENTS_RE.search(raw):
+        return "creditors"
+    return None
+
+
 # Noise words stripped when extracting a party/ledger name from free text
 _LEDGER_STOPWORDS = {
     "ledger", "ledgers", "statement", "stament", "statment", "stmt", "account", "ac", "a/c",
@@ -277,24 +304,14 @@ def try_fast_route(
     # ------------------------------------------------------------------
     # 0. All Debtors / Creditors Dedicated Party Statements PDF (1+ Page per Party)
     # ------------------------------------------------------------------
-    if re.search(
-        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:debtors?|debotrs?|debters?|receivables?)\s+(?:ka\s+)?(?:statements?|statments?|staments?|ledgers?|khata)\b"
-        r"|\b(?:statements?|statments?)\s+(?:of\s+)?(?:all\s+)?(?:sundry\s+)?(?:debtors?|debotrs?)\b"
-        r"|\b(?:debtors?|debotrs?)\s+(?:statements?|statments?|ledgers)\b",
-        text_low,
-    ):
+    bulk_group = match_bulk_party_statements_query(raw)
+    if bulk_group == "debtors":
         return _return_pdf_response(
             engine,
             "debtors_statements",
             company_query=company_hint,
         )
-
-    if re.search(
-        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:creditors?|payables?)\s+(?:ka\s+)?(?:statements?|statments?|staments?|ledgers?|khata)\b"
-        r"|\b(?:statements?|statments?)\s+(?:of\s+)?(?:all\s+)?(?:sundry\s+)?creditors?\b"
-        r"|\bcreditors?\s+(?:statements?|statments?|ledgers)\b",
-        text_low,
-    ):
+    if bulk_group == "creditors":
         return _return_pdf_response(
             engine,
             "creditors_statements",

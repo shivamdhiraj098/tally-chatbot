@@ -268,3 +268,74 @@ def test_all_debtors_dedicated_statements_pdf_one_page_per_party(single_company_
     assert data["party_count"] >= 2
     page_count = pdf_bytes.count(b"/Type /Page") - pdf_bytes.count(b"/Type /Pages")
     assert page_count >= data["party_count"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_sends_one_separate_pdf_per_debtor_with_retry_after(tmp_path):
+    """'all debtors statement' in Telegram must send N individual party PDFs and survive RetryAfter."""
+    from types import SimpleNamespace
+    from telegram.error import RetryAfter
+
+    from backend.bot.telegram_bot import TallyTelegramBot
+    from backend.db.engine import get_db_session, init_db, reset_engine
+
+    db_file = tmp_path / "bulk_pdfs.db"
+    reset_engine(f"sqlite:///{db_file.as_posix()}")
+    init_db()
+
+    sim = TallySimulatorState()
+    meta = parse_companies_xml(_render_companies_xml(sim))[0]
+    sc = sim.companies[meta.name]
+    with get_db_session() as session:
+        repo = TallyRepository(session)
+        repo.sync_masters(parse_masters_xml(_render_masters_xml(sc), meta, is_full_sync=True))
+        vchs = parse_vouchers_xml(_render_vouchers_xml(sc))
+        repo.sync_vouchers(
+            VouchersSyncRequest(company_guid=meta.guid, vouchers=vchs, max_vch_alter_id=meta.last_vch_alter_id)
+        )
+        expected_parties = TallyAccountingEngine(session).get_all_party_statements("Bharat Steel", "debtors")["party_count"]
+
+    assert expected_parties >= 2
+
+    sent_docs: list[dict] = []
+    sent_texts: list[str] = []
+    injected_retry = {"fired": False}
+
+    class _FakeBot:
+        async def send_chat_action(self, chat_id, action):
+            return None
+
+        async def send_document(self, chat_id, document, filename, caption=None, parse_mode=None):
+            # Simulate a Telegram flood-control RetryAfter on the 2nd PDF to prove zero drops!
+            if len(sent_docs) == 1 and not injected_retry["fired"]:
+                injected_retry["fired"] = True
+                raise RetryAfter(0.01)
+            raw = document.read()
+            sent_docs.append({"filename": filename, "caption": caption or "", "bytes": raw})
+
+    class _FakeMsg:
+        text = "all debtors statement"
+
+        async def reply_text(self, text, **kwargs):
+            sent_texts.append(text)
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=555555),
+        effective_message=_FakeMsg(),
+    )
+    ctx = SimpleNamespace(bot=_FakeBot())
+
+    bot_handler = TallyTelegramBot()
+    sent_count = await bot_handler._send_bulk_party_statement_pdfs(
+        update, ctx, party_group="debtors", pace_seconds=0.0
+    )
+
+    assert injected_retry["fired"] is True
+    assert sent_count == expected_parties
+    assert len(sent_docs) == expected_parties
+    # Every single party got its own valid standalone PDF with party name in filename!
+    assert all(d["bytes"].startswith(b"%PDF-") for d in sent_docs)
+    assert all("_Statement_" in d["filename"] and d["filename"].endswith(".pdf") for d in sent_docs)
+    assert f"1/{expected_parties}" in sent_docs[0]["caption"]
+    assert f"{expected_parties}/{expected_parties}" in sent_docs[-1]["caption"]
+    assert any("Completed!" in t for t in sent_texts)
