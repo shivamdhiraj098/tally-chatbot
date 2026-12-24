@@ -1755,6 +1755,187 @@ def render_generic_text_pdf(
 # ======================================================================
 # Unified PDF Dispatcher
 # ======================================================================
+# ======================================================================
+# 2b. All Debtors / Creditors Dedicated Party Statements PDF (1+ Page per Party)
+# ======================================================================
+def render_all_party_statements_pdf(
+    engine: TallyAccountingEngine,
+    company_query: Optional[str],
+    party_group: str = "debtors",
+    from_date: Optional[date] = None,
+    to_date: Optional[date] = None,
+) -> tuple[Optional[bytes], str, str, dict[str, Any]]:
+    """Build ONE multi-page PDF with a Master Index followed by dedicated page(s) for EVERY party."""
+    data = engine.get_all_party_statements(
+        company_query,
+        party_group=party_group,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    if "error" in data:
+        return None, "", data["error"], data
+
+    comp = data["company_name"]
+    is_debtors = party_group.strip().lower().startswith("deb")
+    group_label = "Sundry Debtors" if is_debtors else "Sundry Creditors"
+    short_lbl = "Debtors" if is_debtors else "Creditors"
+    sync_ts = data.get("last_sync_at") or "N/A"
+    parties = data.get("parties", [])
+
+    pdf = TallyPDF(
+        title=f"All {short_lbl} — Dedicated Party Ledger Statements",
+        subtitle=f"{comp}  |  Period: {data['period']}  |  {len(parties)} Parties",
+        sync_ts=sync_ts,
+    )
+    pdf.add_page()
+
+    # Master Index / Summary KPI Cards
+    pdf.add_kpi_cards(
+        [
+            (f"Total {short_lbl}", str(len(parties)), "Dedicated pages below", NAVY),
+            (
+                "Total Receivables" if is_debtors else "Total Payables",
+                data["total_outstanding_short"],
+                data["total_outstanding_formatted"],
+                BLUE if is_debtors else AMBER,
+            ),
+            ("Total Entries", f"{data['total_transactions']:,}", data["period"], GREEN),
+        ]
+    )
+
+    # Master Index Table
+    if parties:
+        pdf.add_section_heading(
+            f"Master Index — All {len(parties)} {group_label}",
+            right_note="Sorted highest outstanding first • Each party starts on a new page below",
+        )
+        idx_rows = [
+            [
+                str(i),
+                p["ledger_name"],
+                p["opening_balance"],
+                p["period_debit_formatted"],
+                p["period_credit_formatted"],
+                p["closing_balance"],
+            ]
+            for i, p in enumerate(parties, start=1)
+        ]
+        pdf.add_styled_table(
+            headers=["#", "Party Name", "Opening Bal", "Total Dr", "Total Cr", "Closing Balance"],
+            rows=idx_rows,
+            col_widths=[10, 62, 28, 28, 28, 30],
+            alignments=["CENTER", "LEFT", "RIGHT", "RIGHT", "RIGHT", "RIGHT"],
+            font_size=7.0,
+        )
+    else:
+        pdf.set_font("DejaVu", "", 9.5)
+        pdf.cell(0, 8, f"No active {group_label} found for {data['period']}.", new_x="LMARGIN", new_y="NEXT")
+
+    # Dedicated Page(s) for EVERY Party (fresh page break before every party!)
+    for idx_p, p in enumerate(parties, start=1):
+        pdf.add_page()
+
+        # Party Title Banner
+        meta_parts = [f"Period: {data['period']}"]
+        if p.get("gstin"):
+            meta_parts.append(f"GSTIN: {p['gstin']}")
+        if p.get("phone"):
+            meta_parts.append(f"Phone: {p['phone']}")
+        pdf.add_section_heading(
+            f"{idx_p}. {p['ledger_name']}",
+            right_note="  |  ".join(meta_parts[:2]),
+        )
+
+        # 4 Party KPI Cards
+        pdf.add_kpi_cards(
+            [
+                ("Opening Balance", p["opening_balance"], "As of period start", NAVY),
+                ("Total Debit (Dr)", p["period_debit_formatted"], f"{p['total_transactions']} entries", BLUE),
+                ("Total Credit (Cr)", p["period_credit_formatted"], "Payments / Credits", GREEN),
+                (
+                    "Closing Balance",
+                    p["closing_balance"],
+                    "Net Receivable" if is_debtors else "Net Payable",
+                    RED if p["net_due"] > 0 else GREEN,
+                ),
+            ]
+        )
+
+        txns = p.get("transactions", [])
+        if txns:
+            t_rows = []
+            for t in txns:
+                desc = t.get("narration") or t.get("party_or_ref") or "—"
+                dr_s = format_inr(t["debit"]) if t["debit"] > 0 else ""
+                cr_s = format_inr(t["credit"]) if t["credit"] > 0 else ""
+                t_rows.append(
+                    [
+                        t["date"],
+                        t["voucher_type"],
+                        t.get("voucher_number") or "—",
+                        _safe_text(desc, 70),
+                        dr_s,
+                        cr_s,
+                        t["running_balance"],
+                    ]
+                )
+            pdf.add_styled_table(
+                headers=["Date", "Type", "Vch No", "Particulars / Narration", "Debit (₹)", "Credit (₹)", "Balance"],
+                rows=t_rows,
+                col_widths=[20, 20, 18, 52, 24, 24, 28],
+                alignments=["LEFT", "LEFT", "LEFT", "LEFT", "RIGHT", "RIGHT", "RIGHT"],
+                total_row=[
+                    "",
+                    "TOTAL",
+                    f"{len(txns)} vch",
+                    f"Closing: {p['closing_balance']}",
+                    p["period_debit_formatted"],
+                    p["period_credit_formatted"],
+                    p["closing_balance"],
+                ],
+                font_size=7.0,
+            )
+        else:
+            pdf.set_font("DejaVu", "", 9.0)
+            pdf.set_text_color(*TEXT_MUTED)
+            pdf.cell(
+                0,
+                8,
+                f"No transactions in {data['period']} (Opening / Closing Balance carried forward: {p['closing_balance']}).",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
+            pdf.set_text_color(*TEXT_DARK)
+
+    top_preview = [
+        f"{i}. {p['ledger_name']}: **{p['closing_balance']}** ({p['total_transactions']} entries)"
+        for i, p in enumerate(parties[:5], start=1)
+    ]
+    cap_lines = [
+        f"**{comp}** — All {short_lbl} Dedicated Statements PDF",
+        f"• **Parties Included:** **{len(parties)} {group_label}** _(dedicated page(s) per party)_",
+        f"• **Total {'Receivables' if is_debtors else 'Payables'}:** **{data['total_outstanding_short']}** ({data['total_outstanding_formatted']})",
+        f"• **Period:** {data['period']} ({data['total_transactions']:,} total entries)",
+    ]
+    if top_preview:
+        cap_lines.append("\n**Top 5 Parties** _(all dedicated statements inside PDF)_:\n" + "\n".join(top_preview))
+    cap_lines.append(f"\n_Data as of: {sync_ts}_")
+
+    filename = make_pdf_filename(comp, f"{short_lbl}_Statements")
+    return (
+        pdf.to_bytes(),
+        filename,
+        "\n".join(cap_lines),
+        {
+            "company_name": comp,
+            "party_group": group_label,
+            "party_count": len(parties),
+            "total_outstanding": data["total_outstanding"],
+            "total_transactions": data["total_transactions"],
+        },
+    )
+
+
 def generate_pdf_by_type(
     engine: TallyAccountingEngine,
     report_type: str,
@@ -1770,6 +1951,22 @@ def generate_pdf_by_type(
     """Unified PDF generator returning (pdf_bytes, filename, caption, summary_dict)."""
     rt = (report_type or "").strip().lower().replace("-", "_").replace(" ", "_")
 
+    if rt in ("debtors_statements", "debtor_statements", "all_debtors_statements", "all_debtor_statements", "debtors_statement"):
+        return render_all_party_statements_pdf(
+            engine,
+            company_query=company_query,
+            party_group="debtors",
+            from_date=from_date,
+            to_date=to_date,
+        )
+    if rt in ("creditors_statements", "creditor_statements", "all_creditors_statements", "creditors_statement"):
+        return render_all_party_statements_pdf(
+            engine,
+            company_query=company_query,
+            party_group="creditors",
+            from_date=from_date,
+            to_date=to_date,
+        )
     if rt in ("receivables", "debtors", "debtor", "receivable", "receivables_ageing", "ageing", "aging", "overdue"):
         return render_outstanding_pdf(
             engine,

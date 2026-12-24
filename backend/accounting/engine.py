@@ -994,6 +994,163 @@ class TallyAccountingEngine:
             "other_matching_ledgers": suggestions[:3],
         }
 
+    def get_all_party_statements(
+        self,
+        company_query: Optional[str],
+        party_group: str = "debtors",  # 'debtors' or 'creditors'
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+    ) -> dict[str, Any]:
+        """Batch-fetch full chronological ledger statements for ALL active Debtors (or Creditors) in 3 SQL queries."""
+        comp, err = self.resolve_company(company_query)
+        if err or comp is None:
+            return {"error": err}
+
+        is_debtors = not party_group.strip().lower().startswith("cred")
+        end_dt = self._effective_as_of(comp, to_date)
+        fy_start, _ = get_indian_fy(end_dt, self.settings.fy_start_month, self.settings.fy_start_day)
+        start_dt = from_date or fy_start
+        sym = comp.currency_symbol
+
+        # Query 1: All Sundry Debtors (or Creditors) ledgers
+        ledgers = list(
+            self.session.execute(
+                select(Ledger).where(
+                    Ledger.company_id == comp.id,
+                    Ledger.is_debtor.is_(True) if is_debtors else Ledger.is_creditor.is_(True),
+                )
+            ).scalars()
+        )
+        if not ledgers:
+            return {
+                "company_name": comp.name,
+                "party_group": "Sundry Debtors" if is_debtors else "Sundry Creditors",
+                "period": f"{start_dt.isoformat()} to {end_dt.isoformat()}",
+                "last_sync_at": _iso_dt(comp.last_sync_at),
+                "party_count": 0,
+                "total_outstanding": 0.0,
+                "total_outstanding_formatted": format_inr(ZERO, sym),
+                "total_outstanding_short": format_inr_short(ZERO, sym),
+                "total_transactions": 0,
+                "parties": [],
+            }
+
+        ledger_ids = [l.id for l in ledgers]
+
+        # Query 2: Prior-period sums (before start_dt) grouped by ledger_id
+        prior_map: dict[int, Decimal] = {}
+        for i in range(0, len(ledger_ids), 500):
+            id_slice = ledger_ids[i : i + 500]
+            rows = self.session.execute(
+                select(
+                    VoucherLedgerEntry.ledger_id,
+                    func.coalesce(func.sum(VoucherLedgerEntry.amount), 0),
+                )
+                .join(Voucher, Voucher.id == VoucherLedgerEntry.voucher_id)
+                .where(
+                    _valid_voucher_filter(comp.id),
+                    VoucherLedgerEntry.ledger_id.in_(id_slice),
+                    Voucher.voucher_date < start_dt,
+                )
+                .group_by(VoucherLedgerEntry.ledger_id)
+            ).all()
+            for lid, s_amt in rows:
+                prior_map[int(lid)] = _d(s_amt)
+
+        # Query 3: All period transactions for all party ledgers in one batched fetch
+        txns_by_ledger: dict[int, list[tuple[VoucherLedgerEntry, Voucher]]] = defaultdict(list)
+        for i in range(0, len(ledger_ids), 500):
+            id_slice = ledger_ids[i : i + 500]
+            rows = self.session.execute(
+                select(VoucherLedgerEntry, Voucher)
+                .join(Voucher, Voucher.id == VoucherLedgerEntry.voucher_id)
+                .where(
+                    _valid_voucher_filter(comp.id, end_dt),
+                    VoucherLedgerEntry.ledger_id.in_(id_slice),
+                    Voucher.voucher_date >= start_dt,
+                )
+                .order_by(Voucher.voucher_date.asc(), Voucher.id.asc())
+            ).all()
+            for vle, vch in rows:
+                txns_by_ledger[int(vle.ledger_id)].append((vle, vch))
+
+        parties_out: list[dict[str, Any]] = []
+        total_net_outstanding = ZERO
+        total_txns_all = 0
+
+        for ldg in ledgers:
+            opening_signed = _d(ldg.opening_balance) + prior_map.get(ldg.id, ZERO)
+            entries = txns_by_ledger.get(ldg.id, [])
+
+            # Skip completely inactive zero-balance parties with zero transactions
+            if abs(opening_signed) < Decimal("0.01") and not entries:
+                continue
+
+            running = opening_signed
+            total_dr = ZERO
+            total_cr = ZERO
+            txns: list[dict[str, Any]] = []
+            for vle, vch in entries:
+                amt = _d(vle.amount)
+                dr = _d(vle.debit_amount)
+                cr = _d(vle.credit_amount)
+                total_dr += dr
+                total_cr += cr
+                running += amt
+                txns.append(
+                    {
+                        "date": vch.voucher_date.isoformat(),
+                        "voucher_type": vch.voucher_type,
+                        "voucher_number": vch.voucher_number,
+                        "party_or_ref": vch.party_ledger_name or vch.reference,
+                        "narration": vch.narration,
+                        "debit": float(dr),
+                        "credit": float(cr),
+                        "running_balance": format_dr_cr(running, sym),
+                    }
+                )
+
+            # For Debtors, Dr balance is negative in Tally -> positive receivable is (-running)
+            # For Creditors, Cr balance is positive in Tally -> positive payable is (+running)
+            net_due = (-running) if is_debtors else running
+            if net_due > ZERO:
+                total_net_outstanding += net_due
+            total_txns_all += len(txns)
+
+            parties_out.append(
+                {
+                    "ledger_name": ldg.name,
+                    "gstin": ldg.gstin,
+                    "phone": ldg.phone,
+                    "opening_balance": format_dr_cr(opening_signed, sym),
+                    "period_debit": float(total_dr),
+                    "period_debit_formatted": format_inr(total_dr, sym),
+                    "period_credit": float(total_cr),
+                    "period_credit_formatted": format_inr(total_cr, sym),
+                    "closing_balance_signed": float(running),
+                    "closing_balance": format_dr_cr(running, sym),
+                    "net_due": float(net_due),
+                    "total_transactions": len(txns),
+                    "transactions": txns,
+                }
+            )
+
+        # Sort highest outstanding due first (largest active parties at the front of the PDF)
+        parties_out.sort(key=lambda p: (p["net_due"], p["period_debit"]), reverse=True)
+
+        return {
+            "company_name": comp.name,
+            "party_group": "Sundry Debtors" if is_debtors else "Sundry Creditors",
+            "period": f"{start_dt.isoformat()} to {end_dt.isoformat()}",
+            "last_sync_at": _iso_dt(comp.last_sync_at),
+            "party_count": len(parties_out),
+            "total_outstanding": float(total_net_outstanding),
+            "total_outstanding_formatted": format_inr(total_net_outstanding, sym),
+            "total_outstanding_short": format_inr_short(total_net_outstanding, sym),
+            "total_transactions": total_txns_all,
+            "parties": parties_out,
+        }
+
     # ------------------------------------------------------------------
     # 6. Receivables / Payables & Bill-wise Ageing Analysis
     # ------------------------------------------------------------------

@@ -512,6 +512,7 @@ class TallyTelegramBot:
                 "**PDF Report Generator** (Zero-AI, Instant, Full Data):\n\n"
                 "• `/pdf billing` — Today's billing & product register PDF\n"
                 "• `/pdf debtors` — Complete list of ALL Sundry Debtors + ageing\n"
+                "• `/pdf debtors_statements` — Dedicated ledger statement page(s) for EVERY debtor in 1 PDF\n"
                 "• `/pdf creditors` — Complete list of ALL Sundry Creditors\n"
                 "• `/pdf ledger <party name>` — Complete chronological party ledger\n"
                 "• `/pdf pnl` — Full Profit & Loss with ledger breakdown\n"
@@ -538,6 +539,8 @@ class TallyTelegramBot:
 
         direct_types = {
             "billing", "daily_billing", "bills",
+            "debtors_statements", "debtor_statements", "all_debtors_statements",
+            "creditors_statements", "creditor_statements", "all_creditors_statements",
             "debtors", "debtor", "receivables", "receivable", "ageing", "aging", "overdue",
             "creditors", "creditor", "payables", "payable",
             "pnl", "p&l", "profit", "expenses",

@@ -275,6 +275,31 @@ def try_fast_route(
     company_hint = _extract_company_hint(session, text_low)
 
     # ------------------------------------------------------------------
+    # 0. All Debtors / Creditors Dedicated Party Statements PDF (1+ Page per Party)
+    # ------------------------------------------------------------------
+    if re.search(
+        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:debtors?|debotrs?|debters?|receivables?)\s+(?:ka\s+)?(?:statements?|statments?|ledgers?|khata)\b"
+        r"|\b(?:debtors?|debotrs?)\s+(?:statements|ledgers)\b",
+        text_low,
+    ):
+        return _return_pdf_response(
+            engine,
+            "debtors_statements",
+            company_query=company_hint,
+        )
+
+    if re.search(
+        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:creditors?|payables?)\s+(?:ka\s+)?(?:statements?|statments?|ledgers?|khata)\b"
+        r"|\bcreditors?\s+(?:statements|ledgers)\b",
+        text_low,
+    ):
+        return _return_pdf_response(
+            engine,
+            "creditors_statements",
+            company_query=company_hint,
+        )
+
+    # ------------------------------------------------------------------
     # 1. Debtors / Receivables / Ageing
     # ------------------------------------------------------------------
     if _has_any(
