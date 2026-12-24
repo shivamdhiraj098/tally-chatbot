@@ -1110,6 +1110,10 @@ class TallyAccountingEngine:
                     }
                 )
 
+            # Match Tally's Sundry Debtors/Creditors list: skip settled ₹0.00 closing-balance parties
+            if abs(running) < Decimal("0.01"):
+                continue
+
             # For Debtors, Dr balance is negative in Tally -> positive receivable is (-running)
             # For Creditors, Cr balance is positive in Tally -> positive payable is (+running)
             net_due = (-running) if is_debtors else running
