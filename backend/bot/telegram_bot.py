@@ -658,7 +658,10 @@ class TallyTelegramBot:
         self._active_bulk_sends.add(chat_id)
         sent_count = 0
         try:
-            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+            try:
+                await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+            except Exception:
+                pass
 
             def _fetch_all():
                 with get_db_session() as session:
@@ -695,16 +698,21 @@ class TallyTelegramBot:
 
             failed_parties: list[str] = []
             for idx, party in enumerate(parties, start=1):
-                pdf_bytes, filename, caption = await asyncio.to_thread(
-                    render_single_party_statement_pdf,
-                    comp,
-                    period,
-                    sync_ts,
-                    party,
-                    party_group=party_group,
-                    index=idx,
-                    total_parties=total_n,
-                )
+                try:
+                    pdf_bytes, filename, caption = await asyncio.to_thread(
+                        render_single_party_statement_pdf,
+                        comp,
+                        period,
+                        sync_ts,
+                        party,
+                        party_group=party_group,
+                        index=idx,
+                        total_parties=total_n,
+                    )
+                except Exception:
+                    logger.exception("Failed rendering PDF for party %s", party.get("ledger_name"))
+                    failed_parties.append(party.get("ledger_name") or f"Party #{idx}")
+                    continue
 
                 trimmed = trim_for_caption(caption, max_len=920)
                 html_cap = markdown_to_telegram_html(trimmed)
@@ -775,6 +783,16 @@ class TallyTelegramBot:
                     + ", ".join(failed_parties[:5])
                 )
             await self._send_html_text(update, "\n".join(done_lines))
+            return sent_count
+        except Exception as exc:
+            logger.exception("Bulk party PDF send failed for chat_id=%s", chat_id)
+            try:
+                await self._send_html_text(
+                    update,
+                    f"⚠️ Could not complete sending individual party PDFs (sent {sent_count} so far): `{str(exc)[:180]}`",
+                )
+            except Exception:
+                pass
             return sent_count
         finally:
             self._active_bulk_sends.discard(chat_id)

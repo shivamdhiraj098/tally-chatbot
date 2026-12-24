@@ -398,6 +398,26 @@ def create_app() -> FastAPI:
         with get_db_session() as session:
             return TallyAccountingEngine(session).list_companies()
 
+    @app.get("/api/v1/telegram/status", dependencies=[Depends(verify_sync_api_key)])
+    async def telegram_status():
+        bot_app = getattr(app.state, "bot_app", None)
+        if bot_app is None:
+            return {"telegram_mode": getattr(app.state, "telegram_mode", "disabled"), "initialized": False}
+        try:
+            info = await bot_app.bot.get_webhook_info()
+            return {
+                "telegram_mode": getattr(app.state, "telegram_mode", "disabled"),
+                "initialized": True,
+                "webhook_url": info.url,
+                "pending_update_count": info.pending_update_count,
+                "last_error_date": str(info.last_error_date) if info.last_error_date else None,
+                "last_error_message": info.last_error_message,
+                "max_connections": info.max_connections,
+                "active_bg_tasks": len(getattr(app.state, "bg_tasks", set())),
+            }
+        except Exception as exc:
+            return {"telegram_mode": getattr(app.state, "telegram_mode", "disabled"), "error": str(exc)}
+
     @app.post("/api/v1/ask", dependencies=[Depends(verify_sync_api_key)])
     def ask_question(body: AskRequest):
         with get_db_session() as session:
