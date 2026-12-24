@@ -1783,55 +1783,17 @@ def render_all_party_statements_pdf(
     parties = data.get("parties", [])
 
     pdf = TallyPDF(
-        title=f"All {short_lbl} — Dedicated Party Ledger Statements",
-        subtitle=f"{comp}  |  Period: {data['period']}  |  {len(parties)} Parties",
+        title=f"All {short_lbl} — Party Ledger Statements",
+        subtitle=f"{comp}  |  Period: {data['period']}  |  {len(parties)} Active {short_lbl}",
         sync_ts=sync_ts,
     )
-    pdf.add_page()
 
-    # Master Index / Summary KPI Cards
-    pdf.add_kpi_cards(
-        [
-            (f"Total {short_lbl}", str(len(parties)), "Dedicated pages below", NAVY),
-            (
-                "Total Receivables" if is_debtors else "Total Payables",
-                data["total_outstanding_short"],
-                data["total_outstanding_formatted"],
-                BLUE if is_debtors else AMBER,
-            ),
-            ("Total Entries", f"{data['total_transactions']:,}", data["period"], GREEN),
-        ]
-    )
-
-    # Master Index Table
-    if parties:
-        pdf.add_section_heading(
-            f"Master Index — All {len(parties)} {group_label}",
-            right_note="Sorted highest outstanding first • Each party starts on a new page below",
-        )
-        idx_rows = [
-            [
-                str(i),
-                p["ledger_name"],
-                p["opening_balance"],
-                p["period_debit_formatted"],
-                p["period_credit_formatted"],
-                p["closing_balance"],
-            ]
-            for i, p in enumerate(parties, start=1)
-        ]
-        pdf.add_styled_table(
-            headers=["#", "Party Name", "Opening Bal", "Total Dr", "Total Cr", "Closing Balance"],
-            rows=idx_rows,
-            col_widths=[10, 62, 28, 28, 28, 30],
-            alignments=["CENTER", "LEFT", "RIGHT", "RIGHT", "RIGHT", "RIGHT"],
-            font_size=7.0,
-        )
-    else:
+    if not parties:
+        pdf.add_page()
         pdf.set_font("DejaVu", "", 9.5)
-        pdf.cell(0, 8, f"No active {group_label} found for {data['period']}.", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 8, f"No active {group_label} with non-zero balance found for {data['period']}.", new_x="LMARGIN", new_y="NEXT")
 
-    # Dedicated Page(s) for EVERY Party (fresh page break before every party!)
+    # Dedicated Page(s) for EVERY Party — Page 1 starts immediately with Party #1's statement & transactions!
     for idx_p, p in enumerate(parties, start=1):
         pdf.add_page()
 

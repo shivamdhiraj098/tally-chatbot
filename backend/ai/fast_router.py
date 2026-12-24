@@ -278,8 +278,9 @@ def try_fast_route(
     # 0. All Debtors / Creditors Dedicated Party Statements PDF (1+ Page per Party)
     # ------------------------------------------------------------------
     if re.search(
-        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:debtors?|debotrs?|debters?|receivables?)\s+(?:ka\s+)?(?:statements?|statments?|ledgers?|khata)\b"
-        r"|\b(?:debtors?|debotrs?)\s+(?:statements|ledgers)\b",
+        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:debtors?|debotrs?|debters?|receivables?)\s+(?:ka\s+)?(?:statements?|statments?|staments?|ledgers?|khata)\b"
+        r"|\b(?:statements?|statments?)\s+(?:of\s+)?(?:all\s+)?(?:sundry\s+)?(?:debtors?|debotrs?)\b"
+        r"|\b(?:debtors?|debotrs?)\s+(?:statements?|statments?|ledgers)\b",
         text_low,
     ):
         return _return_pdf_response(
@@ -289,8 +290,9 @@ def try_fast_route(
         )
 
     if re.search(
-        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:creditors?|payables?)\s+(?:ka\s+)?(?:statements?|statments?|ledgers?|khata)\b"
-        r"|\bcreditors?\s+(?:statements|ledgers)\b",
+        r"\b(?:all|sabhi|saare|sare|full|complete)\s+(?:sundry\s+)?(?:creditors?|payables?)\s+(?:ka\s+)?(?:statements?|statments?|staments?|ledgers?|khata)\b"
+        r"|\b(?:statements?|statments?)\s+(?:of\s+)?(?:all\s+)?(?:sundry\s+)?creditors?\b"
+        r"|\bcreditors?\s+(?:statements?|statments?|ledgers)\b",
         text_low,
     ):
         return _return_pdf_response(

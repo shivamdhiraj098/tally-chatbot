@@ -262,9 +262,9 @@ def test_all_debtors_dedicated_statements_pdf_one_page_per_party(single_company_
         assert "Debtors_Statements" in fname
         assert "dedicated" in caption.lower()
 
-    # Verify page count >= 1 (Master Index) + number of active debtors (dedicated page per party!)
+    # Verify page count >= number of active debtors (Page 1 starts directly with Party #1, 1+ dedicated page per party!)
     eng = TallyAccountingEngine(single_company_session)
     data = eng.get_all_party_statements("Bharat Steel", party_group="debtors")
     assert data["party_count"] >= 2
     page_count = pdf_bytes.count(b"/Type /Page") - pdf_bytes.count(b"/Type /Pages")
-    assert page_count >= 1 + data["party_count"]
+    assert page_count >= data["party_count"]
